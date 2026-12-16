@@ -1,0 +1,8 @@
+node_modules/
+cache/
+cache-*/
+.tmp-edge-profile/
+deploy/
+*.log
+.DS_Store
+Thumbs.db

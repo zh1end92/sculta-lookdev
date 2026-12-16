@@ -1,0 +1,346 @@
+{
+  "name": "Nobi Residence (大雄家 · 写实光影版)",
+  "model": "/dist/nobita.glb",
+  "defaultTextureResolution": "2k",
+  "defaultHdriResolution": "2k",
+  "defaultEnvironment": "afternoon",
+  "defaultCamera": "hero",
+  "render": {
+    "maxBounces": 4,
+    "targetSamples": 24,
+    "denoise": true,
+    "oidnWeights": "rt_hdr_alb_nrm.tza",
+    "interactiveScale": 1.0,
+    "exposure": 1.0,
+    "groundBackdrop": {
+      "enabled": true,
+      "size": 140,
+      "y": -0.242,
+      "color": [0.50, 0.52, 0.48],
+      "roughness": 0.95
+    }
+  },
+  "environments": {
+    "afternoon": {
+      "label": "晴朗午后",
+      "polyhaven": "kloofendal_48d_partly_cloudy_puresky",
+      "resolution": "2k",
+      "intensity": 1.12,
+      "rotationYDeg": 130,
+      "backgroundBlur": 0.015,
+      "exposure": 0.96,
+      "glassMode": "reflective",
+      "indoorGlowScale": 0.05,
+      "sun": {
+        "enabled": true,
+        "color": [1.0, 0.95, 0.87],
+        "intensity": 2.5,
+        "position": [17, 21, 18]
+      }
+    },
+    "golden": {
+      "label": "黄金黄昏",
+      "polyhaven": "belfast_sunset_puresky",
+      "resolution": "2k",
+      "intensity": 1.25,
+      "rotationYDeg": 230,
+      "backgroundBlur": 0.02,
+      "exposure": 1.05,
+      "glassMode": "transmissive",
+      "indoorGlowScale": 2.6,
+      "sun": {
+        "enabled": true,
+        "color": [1.0, 0.68, 0.36],
+        "intensity": 3.0,
+        "position": [-22, 7.5, 14]
+      }
+    },
+    "dusk": {
+      "label": "暮色蓝调",
+      "polyhaven": "evening_road_01_puresky",
+      "resolution": "2k",
+      "intensity": 0.62,
+      "rotationYDeg": 160,
+      "backgroundBlur": 0.03,
+      "exposure": 1.12,
+      "glassMode": "transmissive",
+      "indoorGlowScale": 5.2,
+      "sun": {
+        "enabled": false
+      }
+    }
+  },
+  "cameras": {
+    "hero": {
+      "label": "建筑斜角（主图）",
+      "position": [11.6, 5.1, 13.8],
+      "target": [-0.3, 2.4, -0.3],
+      "fov": 35,
+      "fStop": 8.0,
+      "focusDistance": 17.5
+    },
+    "front": {
+      "label": "正立面街景",
+      "position": [-0.3, 2.3, 15.2],
+      "target": [-0.3, 2.6, -0.4],
+      "fov": 34,
+      "fStop": 11.0,
+      "focusDistance": 15.5
+    },
+    "porch": {
+      "label": "玄关与外墙肌理特写",
+      "position": [-4.9, 1.75, 9.2],
+      "target": [-1.8, 1.55, 2.8],
+      "fov": 36,
+      "fStop": 4.0,
+      "focusDistance": 6.8
+    },
+    "engawa": {
+      "label": "缘侧庭院视角",
+      "position": [5.8, 1.9, 8.6],
+      "target": [1.0, 1.9, 1.8],
+      "fov": 38,
+      "fStop": 4.5,
+      "focusDistance": 8.2
+    },
+    "aerial": {
+      "label": "沙盘鸟瞰",
+      "position": [13.0, 11.8, 13.6],
+      "target": [0.0, 2.2, 0.0],
+      "fov": 38,
+      "fStop": 11.0,
+      "focusDistance": 20.5
+    }
+  },
+  "materials": {
+    "wall": {
+      "polyhaven": "painted_plaster_wall",
+      "tileSizeMeters": 2.0,
+      "tint": [0.99, 0.96, 0.89],
+      "normalScale": 0.85,
+      "roughness": 0.92,
+      "metalness": 0.0
+    },
+    "fence": {
+      "polyhaven": "plastered_wall",
+      "tileSizeMeters": 1.9,
+      "tint": [0.87, 0.83, 0.75],
+      "normalScale": 0.95,
+      "roughness": 0.94,
+      "metalness": 0.0
+    },
+    "roof": {
+      "polyhaven": "roof_slates_03",
+      "tileSizeMeters": 1.6,
+      "tint": [0.82, 0.30, 0.22],
+      "normalScale": 0.85,
+      "roughness": 0.44,
+      "metalness": 0.03,
+      "clearcoat": 0.32,
+      "clearcoatRoughness": 0.30
+    },
+    "roof_tile": {
+      "polyhaven": "roof_slates_03",
+      "tileSizeMeters": 1.4,
+      "tint": [0.88, 0.33, 0.24],
+      "normalScale": 0.90,
+      "roughness": 0.40,
+      "metalness": 0.03,
+      "clearcoat": 0.38,
+      "clearcoatRoughness": 0.26
+    },
+    "ridge": {
+      "polyhaven": "roof_slates_03",
+      "tileSizeMeters": 1.2,
+      "tint": [0.64, 0.22, 0.16],
+      "normalScale": 0.85,
+      "roughness": 0.38,
+      "metalness": 0.04,
+      "clearcoat": 0.36,
+      "clearcoatRoughness": 0.28
+    },
+    "wood_mid": {
+      "polyhaven": "wood_floor_deck",
+      "tileSizeMeters": 1.5,
+      "tint": [0.96, 0.86, 0.68],
+      "normalScale": 0.85,
+      "roughness": 0.84,
+      "metalness": 0.0
+    },
+    "wood_door": {
+      "polyhaven": "rough_wood",
+      "tileSizeMeters": 1.4,
+      "tint": [0.92, 0.72, 0.50],
+      "normalScale": 0.90,
+      "roughness": 0.74,
+      "metalness": 0.0
+    },
+    "wood_dark": {
+      "polyhaven": "rough_wood",
+      "tileSizeMeters": 1.4,
+      "tint": [0.68, 0.52, 0.36],
+      "normalScale": 0.80,
+      "roughness": 0.78,
+      "metalness": 0.0
+    },
+    "shutter": {
+      "polyhaven": "rough_wood",
+      "tileSizeMeters": 1.3,
+      "tint": [0.84, 0.72, 0.58],
+      "normalScale": 0.85,
+      "roughness": 0.80,
+      "metalness": 0.0
+    },
+    "foundation": {
+      "polyhaven": "concrete_wall_003",
+      "tileSizeMeters": 1.8,
+      "tint": [0.78, 0.77, 0.74],
+      "normalScale": 0.95,
+      "roughness": 0.92,
+      "metalness": 0.0
+    },
+    "concrete": {
+      "polyhaven": "concrete_floor_02",
+      "tileSizeMeters": 2.4,
+      "tint": [0.90, 0.89, 0.86],
+      "normalScale": 0.82,
+      "roughness": 0.90,
+      "metalness": 0.0
+    },
+    "stone": {
+      "polyhaven": "granite_tile",
+      "tileSizeMeters": 1.4,
+      "tint": [0.82, 0.81, 0.78],
+      "normalScale": 0.85,
+      "roughness": 0.82,
+      "metalness": 0.0
+    },
+    "plinth": {
+      "polyhaven": "concrete_wall_003",
+      "tileSizeMeters": 2.0,
+      "tint": [0.36, 0.37, 0.40],
+      "normalScale": 0.55,
+      "roughness": 0.88,
+      "metalness": 0.0
+    },
+    "gravel": {
+      "polyhaven": "clean_pebbles",
+      "tileSizeMeters": 0.85,
+      "tint": [0.90, 0.88, 0.83],
+      "normalScale": 1.15,
+      "roughness": 0.94,
+      "metalness": 0.0
+    },
+    "yard": {
+      "polyhaven": "leafy_grass",
+      "tileSizeMeters": 1.6,
+      "tint": [0.74, 0.84, 0.58],
+      "normalScale": 1.05,
+      "roughness": 0.95,
+      "metalness": 0.0
+    },
+    "frame": {
+      "polyhaven": "painted_plaster_wall",
+      "tileSizeMeters": 1.8,
+      "tint": [0.96, 0.95, 0.91],
+      "normalScale": 0.25,
+      "roughness": 0.55,
+      "metalness": 0.04
+    },
+    "win_frame": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 1.2,
+      "tint": [0.86, 0.87, 0.85],
+      "normalScale": 0.14,
+      "roughness": 0.38,
+      "metalness": 0.55
+    },
+    "gutter": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 1.0,
+      "tint": [0.62, 0.65, 0.70],
+      "normalScale": 0.22,
+      "roughness": 0.38,
+      "metalness": 0.70
+    },
+    "dark_metal": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 0.9,
+      "tint": [0.18, 0.20, 0.24],
+      "normalScale": 0.28,
+      "roughness": 0.40,
+      "metalness": 0.82
+    },
+    "ac_white": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 1.0,
+      "tint": [0.90, 0.90, 0.87],
+      "normalScale": 0.16,
+      "roughness": 0.46,
+      "metalness": 0.18
+    },
+    "post_red": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 0.8,
+      "tint": [0.78, 0.14, 0.12],
+      "normalScale": 0.18,
+      "roughness": 0.28,
+      "metalness": 0.22,
+      "clearcoat": 0.70,
+      "clearcoatRoughness": 0.16
+    },
+    "brass": {
+      "polyhaven": "metal_plate",
+      "useDiffuse": false,
+      "tileSizeMeters": 0.5,
+      "tint": [0.90, 0.72, 0.34],
+      "normalScale": 0.16,
+      "roughness": 0.22,
+      "metalness": 0.95
+    },
+    "glass": {
+      "dayReflective": true,
+      "dayTint": [0.16, 0.24, 0.34],
+      "dayMetalness": 0.14,
+      "tint": [0.62, 0.74, 0.84],
+      "roughness": 0.03,
+      "metalness": 0.0,
+      "transmission": 0.48,
+      "ior": 1.52,
+      "thickness": 0.015,
+      "clearcoat": 1.0,
+      "clearcoatRoughness": 0.02
+    },
+    "frosted": {
+      "tint": [0.88, 0.90, 0.88],
+      "roughness": 0.42,
+      "metalness": 0.0,
+      "transmission": 0.35,
+      "ior": 1.48,
+      "emissive": [1.0, 0.86, 0.62],
+      "emissiveIntensity": 0.6,
+      "indoorGlow": true
+    },
+    "interior_glow": {
+      "tint": [0.36, 0.33, 0.30],
+      "roughness": 0.92,
+      "metalness": 0.0,
+      "emissive": [1.0, 0.78, 0.46],
+      "emissiveIntensity": 1.0,
+      "indoorGlow": true
+    },
+    "lamp_warm": {
+      "tint": [1.0, 0.95, 0.80],
+      "roughness": 0.25,
+      "metalness": 0.0,
+      "emissive": [1.0, 0.78, 0.40],
+      "emissiveIntensity": 4.0,
+      "indoorGlow": true
+    }
+  }
+}
