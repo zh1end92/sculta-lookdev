@@ -28,11 +28,11 @@ function printHelp() {
 
 Usage:
   sculta-lookdev init     <model.glb>   [--out <recipe.json>] [--source polyhaven|procedural] [--res 1k|2k] [--root <dir>] [--json]
-  sculta-lookdev validate <recipe.json> [--root <dir>] [--offline] [--json]
-  sculta-lookdev fetch    <recipe.json> [--offline] [--json]
-  sculta-lookdev serve    <recipe.json> [--port 8788] [--root <dir>]
-  sculta-lookdev render   <recipe.json> --out <photo.png> [--camera hero] [--env afternoon] [--samples 24] [--width 1280] [--height 900] [--mode pbr|raw] [--no-denoise] [--json]
-  sculta-lookdev build    <recipe.json> --out <dir> [--res 1k|2k] [--fallback "Label=path,..."] [--offline] [--json]
+  sculta-lookdev validate <recipe.json> [--root <dir>] [--res 1k|2k] [--offline] [--json]
+  sculta-lookdev fetch    <recipe.json> [--res 1k|2k] [--offline] [--json]
+  sculta-lookdev serve    <recipe.json> [--port 8788] [--res 1k|2k] [--root <dir>]
+  sculta-lookdev render   <recipe.json> --out <photo.png> [--camera hero] [--env afternoon] [--samples 24] [--width 1280] [--height 900] [--mode pbr|raw] [--no-denoise] [--res 1k|2k] [--root <dir>] [--json]
+  sculta-lookdev build    <recipe.json> --out <dir> [--res 1k|2k] [--fallback "Label=path,..."] [--root <dir>] [--offline] [--json]
 `);
 }
 
@@ -72,7 +72,12 @@ async function main() {
   }
 
   if (cmd === 'validate') {
-    const res = await runValidate({ recipePath: target, root: flags.root, offline: Boolean(flags.offline) });
+    const res = await runValidate({
+      recipePath: target,
+      root: flags.root,
+      resolution: flags.res,
+      offline: Boolean(flags.offline),
+    });
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
     } else {
@@ -90,6 +95,7 @@ async function main() {
   if (cmd === 'fetch') {
     const res = await runFetch({
       recipePath: target,
+      resolution: flags.res,
       offline: Boolean(flags.offline),
       onProgress: (m) => { if (!asJson) console.log(`  - ${m}`); },
     });
@@ -104,7 +110,7 @@ async function main() {
   }
 
   if (cmd === 'serve') {
-    const { url } = await runServe({ recipePath: target, root: flags.root, port: flags.port || 8788 });
+    const { url } = await runServe({ recipePath: target, root: flags.root, port: flags.port || 8788, resolution: flags.res });
     console.log(`[sculta-lookdev] Studio running at:\n  ${url}`);
     return;
   }
@@ -126,6 +132,7 @@ async function main() {
       camKey: flags.camera || '',
       mode: flags.mode || 'pbr',
       denoise: !flags['no-denoise'],
+      resolution: flags.res,
       timeoutSec: Number(flags.timeout || 180),
       onLog: (m) => { if (!asJson) console.log(`  [gpu] ${m}`); },
     });

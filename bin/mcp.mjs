@@ -1,25 +1,25 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency stdio JSON-RPC 2.0 MCP Server for sculta-lookdev.
- * Exposes 5 compact AI-agent tools:
+ * Exposes 5 structured AI-agent tools:
  *   lookdev_init, lookdev_validate, lookdev_fetch, lookdev_render, lookdev_build
  */
 import readline from 'node:readline';
 import { runInit, runValidate, runFetch, runRender, runBuild } from '../lib/commands.mjs';
 
 const SERVER_INFO = { name: 'sculta-lookdev-mcp', version: '0.1.0' };
-const PROTOCOL_VERSION = '2024-11-05';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const TOOLS = [
   {
     name: 'lookdev_init',
-    description: 'Inspect a binary .glb model (bbox, materials, surface areas, UV presence) and generate a LookDev JSON recipe using built-in semantic material presets, reporting unmatched materials.',
+    description: 'Inspect an uncompressed binary .glb model (bbox, materials, surface areas, UV presence) and generate a LookDev JSON recipe using built-in semantic material presets, reporting unmatched materials.',
     inputSchema: {
       type: 'object',
       properties: {
         modelPath: { type: 'string', description: 'Path to .glb model file' },
         outPath: { type: 'string', description: 'Destination path for generated recipe JSON' },
-        root: { type: 'string', description: 'Workspace root directory' },
+        root: { type: 'string', description: 'Workspace root directory (default: package root or model parent)' },
         source: { type: 'string', enum: ['polyhaven', 'procedural'], description: 'Material backend (default: polyhaven)' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Default Poly Haven resolution' },
       },
@@ -28,12 +28,13 @@ const TOOLS = [
   },
   {
     name: 'lookdev_validate',
-    description: 'Validate a LookDev recipe JSON against schema rules, the target .glb material list (flagging unmatched/unused materials), and optionally offline cache integrity.',
+    description: 'Validate a LookDev recipe JSON against schema rules, target .glb material coverage, and optionally offline cache SHA-256 integrity.',
     inputSchema: {
       type: 'object',
       properties: {
         recipePath: { type: 'string', description: 'Path to recipe JSON' },
         root: { type: 'string', description: 'Workspace root directory' },
+        resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional resolution cache to verify' },
         offline: { type: 'boolean', description: 'Verify cached assets and OIDN SHA-256 offline' },
       },
       required: ['recipePath'],
@@ -46,6 +47,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         recipePath: { type: 'string', description: 'Path to recipe JSON' },
+        resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional resolution override (e.g. 1k before offline build)' },
         offline: { type: 'boolean', description: 'Verify local cache only without network calls' },
       },
       required: ['recipePath'],
@@ -73,7 +75,7 @@ const TOOLS = [
   },
   {
     name: 'lookdev_build',
-    description: 'Build a self-contained static HTML website bundle (1K textures or pure procedural, with non-WebGPU fallback gallery) ready for Cloudflare Pages / GitHub Pages / Netlify.',
+    description: 'Build a self-contained static HTML website bundle (1K/2K textures or pure procedural, with non-WebGPU fallback gallery) ready for Cloudflare Pages / GitHub Pages / Netlify.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -92,11 +94,31 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
+function requireStringArg(args, key) {
+  if (!args || typeof args !== 'object' || typeof args[key] !== 'string' || !args[key].trim()) {
+    throw new Error(`Missing required string argument: "${key}"`);
+  }
+}
+
 async function handleToolCall(name, args = {}) {
-  if (name === 'lookdev_init') return runInit(args);
-  if (name === 'lookdev_validate') return runValidate(args);
-  if (name === 'lookdev_fetch') return runFetch(args);
+  if (typeof name !== 'string' || !name) {
+    throw new Error('Missing required tool name');
+  }
+  if (name === 'lookdev_init') {
+    requireStringArg(args, 'modelPath');
+    return runInit(args);
+  }
+  if (name === 'lookdev_validate') {
+    requireStringArg(args, 'recipePath');
+    return runValidate(args);
+  }
+  if (name === 'lookdev_fetch') {
+    requireStringArg(args, 'recipePath');
+    return runFetch(args);
+  }
   if (name === 'lookdev_render') {
+    requireStringArg(args, 'recipePath');
+    requireStringArg(args, 'outPath');
     return runRender({
       recipePath: args.recipePath,
       outPath: args.outPath,
@@ -110,77 +132,144 @@ async function handleToolCall(name, args = {}) {
       denoise: args.denoise !== false,
     });
   }
-  if (name === 'lookdev_build') return runBuild(args);
+  if (name === 'lookdev_build') {
+    requireStringArg(args, 'recipePath');
+    requireStringArg(args, 'outDir');
+    return runBuild(args);
+  }
   throw new Error(`Unknown tool: ${name}`);
 }
 
-async function handleRequest(req) {
-  const { id, method, params } = req;
+/**
+ * Processes a single JSON-RPC 2.0 request object and returns a response object,
+ * or `null` when the message is a valid notification (no `id` member).
+ */
+async function processSingleRequest(req) {
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' } };
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(req, 'id');
+  const id = hasId ? req.id : undefined;
+
+  if (req.jsonrpc !== undefined && req.jsonrpc !== '2.0') {
+    return { jsonrpc: '2.0', id: hasId ? id : null, error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' } };
+  }
+  if (typeof req.method !== 'string' || !req.method) {
+    return { jsonrpc: '2.0', id: hasId ? id : null, error: { code: -32600, message: 'Invalid Request: missing method string' } };
+  }
+
+  const { method, params } = req;
+
+  // Per JSON-RPC 2.0: notifications (messages without an `id` property) MUST NOT receive a response.
+  if (!hasId) {
+    return null;
+  }
 
   if (method === 'initialize') {
-    return send({
+    const requestedVersion = params?.protocolVersion;
+    const protocolVersion =
+      typeof requestedVersion === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
+        : SUPPORTED_PROTOCOL_VERSIONS[0];
+    return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion,
         serverInfo: SERVER_INFO,
         capabilities: { tools: {} },
       },
-    });
+    };
   }
 
-  if (method === 'notifications/initialized') return;
-
   if (method === 'ping') {
-    return send({ jsonrpc: '2.0', id, result: {} });
+    return { jsonrpc: '2.0', id, result: {} };
   }
 
   if (method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
   }
 
   if (method === 'tools/call') {
     try {
       const data = await handleToolCall(params?.name, params?.arguments || {});
-      return send({
+      return {
         jsonrpc: '2.0',
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
           isError: data?.ok === false,
         },
-      });
+      };
     } catch (err) {
-      return send({
+      return {
         jsonrpc: '2.0',
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) }],
           isError: true,
         },
-      });
+      };
     }
   }
 
-  if (id !== undefined) {
-    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+}
+
+async function handlePayload(payload) {
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } });
+      return;
+    }
+    const results = [];
+    for (const item of payload) {
+      try {
+        const res = await processSingleRequest(item);
+        if (res !== null) results.push(res);
+      } catch (err) {
+        const hasId = item && typeof item === 'object' && Object.prototype.hasOwnProperty.call(item, 'id');
+        if (hasId) {
+          results.push({ jsonrpc: '2.0', id: item.id, error: { code: -32603, message: err.message || String(err) } });
+        }
+      }
+    }
+    if (results.length > 0) send(results);
+    return;
+  }
+
+  try {
+    const res = await processSingleRequest(payload);
+    if (res !== null) send(res);
+  } catch (err) {
+    const hasId = payload && typeof payload === 'object' && Object.prototype.hasOwnProperty.call(payload, 'id');
+    send({
+      jsonrpc: '2.0',
+      id: hasId ? payload.id : null,
+      error: { code: -32603, message: err.message || String(err) },
+    });
   }
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let messageQueue = Promise.resolve();
+
 rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let req;
-  try {
-    req = JSON.parse(trimmed);
-  } catch (err) {
-    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
-    return;
-  }
-  handleRequest(req).catch((err) => {
-    if (req.id !== undefined) {
-      send({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: err.message || String(err) } });
+  messageQueue = messageQueue.then(async () => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let payload;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch (err) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
+      return;
+    }
+    try {
+      await handlePayload(payload);
+    } catch (err) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32603, message: err.message || String(err) } });
     }
   });
 });

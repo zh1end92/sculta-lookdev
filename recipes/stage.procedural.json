@@ -196,13 +196,15 @@
         0.42,
         0.52
       ],
-      "roughness": 0.14,
+      "roughness": 0.28,
       "metalness": 0,
-      "transmission": 0.45,
-      "ior": 1.52,
-      "thickness": 0.02,
-      "clearcoat": 1,
-      "clearcoatRoughness": 0.02
+      "emissive": [
+        0.35,
+        0.42,
+        0.52
+      ],
+      "emissiveIntensity": 3.2,
+      "indoorGlow": true
     },
     "truss": {
       "procedural": {
