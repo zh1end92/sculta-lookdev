@@ -18,10 +18,10 @@ sculta-lookdev inspect model.glb --json
 # Step 2 (1-shot fast preview, 800x600 @ 8 spp + OIDN): honors Sculta's own camera()/sun()/light()
 sculta-lookdev render model.glb --out preview.png --quality fast --json
 
-# Step 2b (Override specific Sculta materials with explicit presets + environment):
+# Step 2b (Override specific Sculta materials with explicit presets + studio softbox & cyclorama):
 sculta-lookdev render model.glb \
-  --mat pedestal=stone,gear_body=brushed_steel,accent_ring=brass \
-  --env golden --quality fast --out preview.png --json
+  --mat pedestal=walnut,gear_body=chrome,accent_ring=copper,gradient_orb=velvet,glass_dome=tinted_glass \
+  --env studio_softbox --backdrop cyclorama --quality fast --out preview.png --json
 ```
 
 Use `--source polyhaven` with `--mat` to bind CC0 scanned Poly Haven maps instead of zero-download procedural PBR textures (`--source procedural`, default).
@@ -44,12 +44,19 @@ sculta-lookdev serve model.glb --port 8788 --json
 
 Query live metadata anytime via `sculta-lookdev presets --json`.
 
-- **Material presets (`--mat name=preset` or `materials.<name>.preset`)**:
-  - Architectural: `plaster`, `brick`, `concrete`, `wood_plank`, `wood_dark`, `roof_tile`, `stone`, `grass`, `gravel`
-  - Product / CAD: `brushed_steel`, `painted_metal`, `brass`, `ceramic`, `fabric`, `glass`, `frosted_glass`, `emissive`
-- **Environment presets (`--env <name>` or `environment`)**:
-  - Zero-download analytic skies: `studio` (default), `daylight`, `golden`
-  - Poly Haven CC0 360° HDRIs: `sky_afternoon`, `sky_golden`, `sky_dusk`
+- **Material presets (28 total, `--mat name=preset` or `materials.<name>.preset`)**:
+  - Architectural: `plaster`, `brick`, `concrete`, `wood_plank`, `wood_dark`, `roof_tile`, `stone`, `grass`, `gravel`, `marble`
+  - Metals: `brushed_steel`, `anodized_aluminum`, `chrome`, `copper`, `brass`, `painted_metal`
+  - Product / Furniture / Organic: `walnut`, `leather`, `plastic_gloss`, `plastic_matte`, `rubber`, `ceramic`, `fabric`, `velvet`
+  - Optical / Emissive: `glass`, `tinted_glass`, `frosted_glass`, `emissive`
+- **Environment presets (10 total, `--env <name>` or `environment`)**:
+  - Zero-download photography studios: `studio_softbox` (bright neutral softboxes), `studio_dark` (moody charcoal rim-lit studio)
+  - Zero-download analytic outdoor skies: `studio` (default), `daylight`, `golden`
+  - Poly Haven CC0 360° studio & sky HDRIs: `photo_studio`, `photo_studio_dramatic`, `sky_afternoon`, `sky_golden`, `sky_dusk`
+- **Studio backdrop (`--backdrop <style>` or `render.groundBackdrop.style`)**:
+  - `none` | `plane` (flat ground) | `cyclorama` (seamless curved studio L-sweep auto-anchored to model bottom)
+- **UV projection (`uvMode`)**:
+  - `auto` (default — preserves Sculta `box_uv()` / `unwrap()`, projects metric box UV when missing), `box`, `cylindrical` (seamless curved cylinder + planar caps), `spherical` (seamless sphere + stabilized poles), `keep`
 - **Quality tiers (`--quality <tier>`)**:
   - `fast`: `800×600`, `8 spp`, OIDN on (default for direct `.glb` previews)
   - `standard`: `1280×900`, `24 spp`, OIDN on (default for `.json` recipes)
@@ -75,7 +82,9 @@ Everything except `model` is optional. Omitted cameras inherit Sculta `0.5.0` `c
 
 - `resolution`: single global resolution (`1k` default, or `2k` / `4k`) shared across all commands.
 - `environment` vs `environments`: mutually exclusive — declare either shorthand `"environment": "studio"` **or** a named `"environments": { ... }` map, never both.
-- `uvMode`: `"auto"` (default — keeps Sculta `box_uv()` / `unwrap()` UVs, projects 1:1 meter box UVs only when missing), `"box"`, or `"keep"`.
+- `uvMode`: `"auto"` (default — keeps Sculta `box_uv()` / `unwrap()` UVs, projects 1:1 meter box UVs only when missing), `"box"`, `"cylindrical"`, `"spherical"`, or `"keep"`.
+- `render.groundBackdrop`: `{ "enabled": true, "style": "plane" | "cyclorama", "color"?: [r,g,b], "roughness"?: 0..1, "y"?: number, "size"?: number }` (or override via `--backdrop none|plane|cyclorama`).
+- Physical PBR override fields supported natively by WebGPU path tracing: `tint`, `roughness`, `metalness`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenRoughness`, `sheenColor`, `anisotropy`, `anisotropyRotation`, `transmission`, `ior`, `thickness`, `attenuationColor`, `attenuationDistance`, `emissive`, `emissiveIntensity`, `normalScale`.
 - `modelLights`: `"keep"` (default — uses Sculta `sun()` / `light()` without stacking a duplicate default sun) or `"ignore"`.
 
 ## 4. Sculta GLB Contract & Common Error / Warning Codes

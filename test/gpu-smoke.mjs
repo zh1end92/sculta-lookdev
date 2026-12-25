@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Strict Real-GPU WebGPU End-to-End Smoke Suite for sculta-lookdev v1.0.
+ * Strict Real-GPU WebGPU End-to-End Smoke Suite for sculta-lookdev v1.1.
  *
  * Requires a WebGPU-capable local Chrome/Edge browser.
- * Exercises ALL 5 release-gate GPU scenarios with zero silent skips:
+ * Exercises ALL 6 release-gate GPU scenarios with zero silent skips:
  *   1. Direct Sculta 0.5.0 GLB (`dist/showcase050.glb`) zero-recipe `--quality fast` render:
  *      verifies model camera (`sculta_hero`), model sun+point lights, `box_uv()`, `vcolor()`,
  *      shared-mesh studs, OIDN denoising, and unconditional `WARN_UNASSIGNED_PART` (`bare_pin`).
@@ -15,6 +15,10 @@
  *      still saves a valid non-denoised PNG.
  *   5. Full Poly Haven 1K offline photorealistic render (`recipes/nobita.lookdev.json`) via the
  *      unified `cache/polyhaven/` + `cache/oidn/` cache with 0 warnings.
+ *   6. v1.1 Product Studio Showcase (`recipes/showcase050.studio.json`): zero-download
+ *      `studio_softbox` procedural HDRI, `cyclorama` curved studio backdrop, `cylindrical`/`spherical`
+ *      curved UV projection, `marble`/`leather` procedural textures, `copper` anisotropy,
+ *      and `tinted_glass` volumetric attenuation.
  *
  * Usage:
  *   node test/gpu-smoke.mjs
@@ -223,7 +227,7 @@ async function main() {
     const showcaseGlb = path.join(PKG_ROOT, 'dist', 'showcase050.glb');
     assert.ok(fs.existsSync(showcaseGlb), 'dist/showcase050.glb must exist');
 
-    console.log('\n[gpu-smoke] 1/5: Direct Sculta 0.5.0 GLB zero-recipe --quality fast (auto-camera + model lights + vcolor + bare part warning + OIDN)...');
+    console.log('\n[gpu-smoke] 1/6: Direct Sculta 0.5.0 GLB zero-recipe --quality fast (auto-camera + model lights + vcolor + bare part warning + OIDN)...');
     const out1 = path.join(tmpDir, 'case1_showcase050_native.png');
     const r1 = await runRender({
       inputPath: showcaseGlb,
@@ -250,7 +254,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 2: Direct Sculta 0.5.0 GLB with inline --mat presets (incl. volumetric glass) + --env golden
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 2/5: Direct Sculta 0.5.0 GLB + inline --mat presets (incl. glass) + --env golden...');
+    console.log('\n[gpu-smoke] 2/6: Direct Sculta 0.5.0 GLB + inline --mat presets (incl. glass) + --env golden...');
     const out2 = path.join(tmpDir, 'case2_showcase050_presets.png');
     const r2 = await runRender({
       inputPath: showcaseGlb,
@@ -276,7 +280,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 3: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU pixel check
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 3/5: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU render & pixel check...');
+    console.log('\n[gpu-smoke] 3/6: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU render & pixel check...');
     const instGlb = path.join(tmpDir, 'embedded_tex_instancing.glb');
     await fsp.writeFile(instGlb, buildEmbeddedTextureInstancingGlb());
     const out3 = path.join(tmpDir, 'case3_embedded_tex_instancing.png');
@@ -306,7 +310,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 4: Intentional OIDN missing URL -> automatic non-denoised fallback
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 4/5: OIDN missing weights -> graceful fallback + WARN_DENOISE_FALLBACK...');
+    console.log('\n[gpu-smoke] 4/6: OIDN missing weights -> graceful fallback + WARN_DENOISE_FALLBACK...');
     const out4 = path.join(tmpDir, 'case4_oidn_fallback.png');
     const r4 = await runRender({
       inputPath: showcaseGlb,
@@ -326,7 +330,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 5: Strict offline Poly Haven 1K recipe render (nobita.lookdev.json)
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 5/5: Strict offline Poly Haven 1K render (recipes/nobita.lookdev.json)...');
+    console.log('\n[gpu-smoke] 5/6: Strict offline Poly Haven 1K render (recipes/nobita.lookdev.json)...');
     const nobitaRecipe = path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json');
     const val = await runValidate({ recipePath: nobitaRecipe, offline: true });
     assert.ok(
@@ -349,7 +353,36 @@ async function main() {
     assert.equal(r5.warnings.length, 0, `Expected 0 warnings on nobita render, got: ${JSON.stringify(r5.warnings)}`);
     console.log(`  PASS: ${r5.data.durationSec}s, ${(b5 / 1024).toFixed(1)} KB, resolution=${r5.data.resolution}, warnings=0`);
 
-    console.log('\n[gpu-smoke] ALL 5/5 REAL-GPU V1.0 SMOKE CHECKS PASSED!');
+    // -------------------------------------------------------------------------
+    // Case 6: v1.1 Product Studio Showcase (softbox + cyclorama + curved UVs + new PBR)
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 6/6: v1.1 Product Studio Showcase (studio_softbox + cyclorama + cylindrical/spherical UV + tinted_glass/copper/marble/leather)...');
+    const studioRecipe = path.join(PKG_ROOT, 'recipes', 'showcase050.studio.json');
+    const studioVal = await runValidate({ recipePath: studioRecipe, offline: true });
+    assert.ok(
+      studioVal.ok,
+      `Strict offline validation failed for showcase050.studio.json: ${JSON.stringify([...studioVal.data.errors, ...studioVal.data.cacheErrors])}`,
+    );
+
+    const out6 = path.join(tmpDir, 'case6_showcase050_studio.png');
+    const r6 = await runRender({
+      inputPath: studioRecipe,
+      outPath: out6,
+      quality: 'fast',
+      offline: true,
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    const b6 = assertValidPng(out6, 15_000).length;
+    assert.equal(r6.data.env, 'softbox');
+    assert.equal(r6.data.backdrop, 'cyclorama');
+    assert.equal(r6.data.camera, 'sculta_hero');
+    assert.ok(
+      !r6.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Unexpected OIDN fallback on studio render: ${JSON.stringify(r6.warnings)}`,
+    );
+    console.log(`  PASS: ${r6.data.durationSec}s, ${(b6 / 1024).toFixed(1)} KB, env=${r6.data.env}, backdrop=${r6.data.backdrop}`);
+
+    console.log('\n[gpu-smoke] ALL 6/6 REAL-GPU V1.1 SMOKE CHECKS PASSED!');
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

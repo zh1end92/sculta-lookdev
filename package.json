@@ -1,7 +1,7 @@
 {
   "name": "sculta-lookdev",
-  "version": "1.0.0",
-  "description": "Photorealistic PBR material preview, metric box UV projection, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
+  "version": "1.1.0",
+  "description": "Photorealistic PBR material preview, metric box/curved UV projection, studio softbox/cyclorama staging, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
   "type": "module",
   "license": "MIT",
   "repository": {

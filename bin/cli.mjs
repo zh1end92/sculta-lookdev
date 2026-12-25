@@ -15,12 +15,12 @@ const MULTI_FLAGS = new Set(['mat']);
 const COMMAND_FLAGS = Object.freeze({
   presets: new Set(['json', 'help', 'h']),
   inspect: new Set(['json', 'help', 'h']),
-  init: new Set(['out', 'root', 'env', 'res', 'mat', 'source', 'name', 'json', 'help', 'h']),
+  init: new Set(['out', 'root', 'env', 'backdrop', 'res', 'mat', 'source', 'name', 'json', 'help', 'h']),
   validate: new Set(['root', 'res', 'offline', 'json', 'help', 'h']),
   fetch: new Set(['root', 'res', 'offline', 'json', 'help', 'h']),
-  serve: new Set(['port', 'root', 'env', 'camera', 'mat', 'source', 'res', 'no-denoise', 'offline', 'json', 'help', 'h']),
+  serve: new Set(['port', 'root', 'env', 'camera', 'backdrop', 'mat', 'source', 'res', 'no-denoise', 'offline', 'json', 'help', 'h']),
   render: new Set([
-    'out', 'root', 'env', 'camera', 'mat', 'source', 'res', 'quality',
+    'out', 'root', 'env', 'camera', 'backdrop', 'mat', 'source', 'res', 'quality',
     'width', 'height', 'samples', 'mode', 'no-denoise', 'offline', 'timeout', 'json', 'help', 'h',
   ]),
 });
@@ -83,21 +83,22 @@ function parsePositiveInt(val, flagName) {
 }
 
 function printHelp() {
-  console.log(`sculta-lookdev v1.0 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
+  console.log(`sculta-lookdev v1.1 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
 
 Usage:
   sculta-lookdev inspect  <model.glb>                 [--json]
   sculta-lookdev presets                              [--json]
   sculta-lookdev render   <model.glb | recipe.json>   [--out <preview.png>] [--quality fast|standard|high]
                                                       [--mat name=preset,...] [--source procedural|polyhaven]
-                                                      [--env <name>] [--camera <name>] [--res 1k|2k|4k]
-                                                      [--width N] [--height N] [--samples N] [--mode pbr|raw]
-                                                      [--no-denoise] [--offline] [--root <dir>] [--json]
+                                                      [--env <name>] [--camera <name>] [--backdrop none|plane|cyclorama]
+                                                      [--res 1k|2k|4k] [--width N] [--height N] [--samples N]
+                                                      [--mode pbr|raw] [--no-denoise] [--offline] [--root <dir>] [--json]
   sculta-lookdev serve    <model.glb | recipe.json>   [--port 8788] [--mat name=preset,...] [--source procedural|polyhaven]
-                                                      [--env <name>] [--camera <name>] [--res 1k|2k|4k] [--no-denoise] [--offline] [--root <dir>] [--json]
-  sculta-lookdev init     <model.glb>                 [--out <recipe.json>] [--env studio|daylight|golden|...]
-                                                      [--mat name=preset,...] [--source procedural|polyhaven]
-                                                      [--res 1k|2k|4k] [--root <dir>] [--json]
+                                                      [--env <name>] [--camera <name>] [--backdrop none|plane|cyclorama]
+                                                      [--res 1k|2k|4k] [--no-denoise] [--offline] [--root <dir>] [--json]
+  sculta-lookdev init     <model.glb>                 [--out <recipe.json>] [--env studio|studio_softbox|daylight|...]
+                                                      [--backdrop none|plane|cyclorama] [--mat name=preset,...]
+                                                      [--source procedural|polyhaven] [--res 1k|2k|4k] [--root <dir>] [--json]
   sculta-lookdev validate <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
   sculta-lookdev fetch    <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
 `);
@@ -148,13 +149,15 @@ async function main() {
       console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
     } else {
       console.log('Material presets:');
-      for (const m of res.data.materials) console.log(`  - ${m.id.padEnd(15)} ${m.description}`);
+      for (const m of res.data.materials) console.log(`  - ${m.id.padEnd(18)} ${m.description}`);
       console.log('\nEnvironment presets:');
-      for (const e of res.data.environments) console.log(`  - ${e.id.padEnd(15)} ${e.description}`);
+      for (const e of res.data.environments) console.log(`  - ${e.id.padEnd(22)} ${e.description}`);
       console.log('\nQuality tiers:');
       for (const [k, q] of Object.entries(res.data.qualities)) {
         console.log(`  - ${k.padEnd(15)} ${q.width}x${q.height} @ ${q.samples} spp (denoise=${q.denoise})`);
       }
+      console.log(`\nUV modes: ${res.data.uvModes.join(', ')}`);
+      console.log(`Backdrop styles: ${res.data.backdropStyles.join(', ')}`);
     }
     return;
   }
@@ -184,6 +187,7 @@ async function main() {
       outPath: flags.out,
       root: flags.root,
       environment: flags.env || 'studio',
+      backdrop: flags.backdrop,
       resolution: flags.res || '1k',
       matFlag: flags.mat,
       materialSource: flags.source,
@@ -262,6 +266,7 @@ async function main() {
       port: parsePositiveInt(flags.port, 'port') || 8788,
       envKey: flags.env || '',
       camKey: flags.camera || '',
+      backdrop: flags.backdrop,
       matFlag: flags.mat,
       materialSource: flags.source,
       resolution: flags.res,
@@ -286,6 +291,7 @@ async function main() {
       outPath: flags.out,
       envKey: flags.env || '',
       camKey: flags.camera || '',
+      backdrop: flags.backdrop,
       matFlag: flags.mat,
       materialSource: flags.source,
       resolution: flags.res,

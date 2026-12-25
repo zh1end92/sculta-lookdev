@@ -1,0 +1,48 @@
+{
+  "name": "Sculta 0.5.0 Product Studio Showcase (Zero-Download Procedural + Cyclorama)",
+  "model": "/dist/showcase050.glb",
+  "resolution": "1k",
+  "uvMode": "auto",
+  "modelLights": "ignore",
+  "materialSource": "procedural",
+  "defaultEnvironment": "softbox",
+  "defaultCamera": "sculta_hero",
+  "render": {
+    "maxBounces": 6,
+    "targetSamples": 24,
+    "denoise": true,
+    "proceduralSize": 512,
+    "exposure": 1.0,
+    "groundBackdrop": {
+      "enabled": true,
+      "style": "cyclorama"
+    }
+  },
+  "environments": {
+    "softbox": "studio_softbox",
+    "dark": "studio_dark",
+    "golden": "golden"
+  },
+  "materials": {
+    "pedestal": {
+      "preset": "marble",
+      "tileSizeMeters": 1.4
+    },
+    "gear_body": {
+      "preset": "anodized_aluminum",
+      "tint": [0.76, 0.79, 0.83]
+    },
+    "accent_ring": {
+      "preset": "copper",
+      "uvMode": "cylindrical",
+      "tileSizeMeters": 0.45
+    },
+    "gradient_orb": {
+      "preset": "leather",
+      "uvMode": "spherical"
+    },
+    "glass_dome": {
+      "preset": "tinted_glass"
+    }
+  }
+}

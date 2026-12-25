@@ -32,6 +32,8 @@ import {
   resolveMaterialPreset,
 } from '../lib/core/presets.mjs';
 import {
+  VALID_UV_MODES,
+  VALID_BACKDROP_STYLES,
   VALID_MATERIAL_FIELDS,
   parseInlineMaterials,
   buildStarterRecipe,
@@ -39,7 +41,7 @@ import {
   validateRecipe,
 } from '../lib/core/recipe.mjs';
 import { applyMetricBoxUVs } from '../lib/engine/box-uv.mjs';
-import { listProceduralMaterials } from '../lib/engine/procedural-materials.mjs';
+import { listProceduralMaterials, generateProceduralPbrSet } from '../lib/engine/procedural-materials.mjs';
 import { PKG_ROOT, isInsideDir, toWorkspaceUrlPath } from '../lib/runtime/workspace-paths.mjs';
 import { createStudioServer } from '../lib/runtime/server.mjs';
 import { prepareSession } from '../lib/runtime/workflows.mjs';
@@ -802,6 +804,47 @@ test('8. Metric Box UV projection modes (auto, box, keep)', () => {
   const r4 = applyMetricBoxUVs(THREE, mKeepNoUv, 2.0, 0, 'keep');
   assert.equal(r4.modeApplied, 'skipped');
   assert.equal(mKeepNoUv.geometry.attributes.uv, undefined);
+
+  // Cylindrical projection on a 32-segment cylinder: zero NaNs, seamless wraparound triangles, planar caps
+  const cylGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.4, 32, 2);
+  cylGeo.deleteAttribute('uv');
+  const cylMesh = new THREE.Mesh(cylGeo, new THREE.MeshStandardMaterial());
+  const rCyl = applyMetricBoxUVs(THREE, cylMesh, 0.5, 0, 'cylindrical');
+  assert.equal(rCyl.modeApplied, 'cylindrical');
+  const cylUv = cylMesh.geometry.attributes.uv;
+  const cylPos = cylMesh.geometry.attributes.position;
+  assert.ok(cylUv && cylUv.count === cylPos.count);
+  const cylRepeats = Math.max(1, Math.round(2 * Math.PI * 0.5 / 0.5));
+  for (let i = 0; i < cylUv.count; i += 3) {
+    const u0 = cylUv.getX(i), u1 = cylUv.getX(i + 1), u2 = cylUv.getX(i + 2);
+    const v0 = cylUv.getY(i), v1 = cylUv.getY(i + 1), v2 = cylUv.getY(i + 2);
+    assert.ok([u0, u1, u2, v0, v1, v2].every(Number.isFinite), 'Cylindrical UV must be finite');
+    const spanU = Math.max(u0, u1, u2) - Math.min(u0, u1, u2);
+    assert.ok(
+      spanU <= cylRepeats * 0.5 + 1e-4,
+      `Cylindrical seam stretch detected on triangle ${i / 3}: spanU=${spanU} > ${cylRepeats * 0.5}`,
+    );
+  }
+
+  // Spherical projection on a 32x16 sphere: zero NaNs, zero seam-wrap stretch, stabilized polar triangles
+  const sphGeo = new THREE.SphereGeometry(0.6, 32, 16);
+  sphGeo.deleteAttribute('uv');
+  const sphMesh = new THREE.Mesh(sphGeo, new THREE.MeshStandardMaterial());
+  const rSph = applyMetricBoxUVs(THREE, sphMesh, 0.5, 0, 'spherical');
+  assert.equal(rSph.modeApplied, 'spherical');
+  const sphUv = sphMesh.geometry.attributes.uv;
+  assert.ok(sphUv && sphUv.count === sphMesh.geometry.attributes.position.count);
+  const sphRepeats = Math.max(1, Math.round(2 * Math.PI * 0.6 / 0.5));
+  for (let i = 0; i < sphUv.count; i += 3) {
+    const u0 = sphUv.getX(i), u1 = sphUv.getX(i + 1), u2 = sphUv.getX(i + 2);
+    const v0 = sphUv.getY(i), v1 = sphUv.getY(i + 1), v2 = sphUv.getY(i + 2);
+    assert.ok([u0, u1, u2, v0, v1, v2].every(Number.isFinite), 'Spherical UV must be finite');
+    const spanU = Math.max(u0, u1, u2) - Math.min(u0, u1, u2);
+    assert.ok(
+      spanU <= sphRepeats * 0.5 + 1e-4,
+      `Spherical seam stretch detected on triangle ${i / 3}: spanU=${spanU} > ${sphRepeats * 0.5}`,
+    );
+  }
 });
 
 test('9. Workspace path confinement & local studio /__session HTTP server', async () => {
@@ -1176,4 +1219,146 @@ test('11. Unconditional WARN_UNASSIGNED_PART contract & serve --json startup out
       else child.once('close', resolve);
     });
   }
+});
+
+test('13. v1.1.0 Preview Upgrade: 28 presets, 10 environments, new procedural generators, PBR fields, cyclorama & --backdrop', async () => {
+  // 13a. Expanded preset & environment catalog counts and shared enum visibility
+  assert.equal(Object.keys(MATERIAL_PRESETS).length, 28);
+  assert.equal(Object.keys(ENVIRONMENT_PRESETS).length, 10);
+  assert.deepEqual(VALID_UV_MODES, ['auto', 'box', 'cylindrical', 'spherical', 'keep']);
+  assert.deepEqual(VALID_BACKDROP_STYLES, ['none', 'plane', 'cyclorama']);
+
+  // 13b. Every procedural texture generator (incl. marble, leather, weave) produces valid DataTextures
+  const generators = listProceduralMaterials();
+  for (const name of ['marble', 'leather', 'weave', 'stucco', 'terracotta_tile', 'cedar_wood', 'concrete', 'granite', 'pebbles', 'grass', 'brushed_metal']) {
+    assert.ok(generators.includes(name), `Missing procedural generator: ${name}`);
+    const set = generateProceduralPbrSet(THREE, { type: name }, 16);
+    assert.ok(set.map?.image?.data?.length === 16 * 16 * 4);
+    assert.ok(set.normalMap?.image?.data?.length === 16 * 16 * 4);
+    assert.ok(set.roughnessMap?.image?.data?.length === 16 * 16 * 4);
+  }
+
+  // 13c. Strict validation of new PBR fields (sheen, anisotropy, attenuation) + groundBackdrop + proceduralStudio
+  const validNewFields = validateRecipe({
+    model: '/dist/showcase050.glb',
+    uvMode: 'cylindrical',
+    render: {
+      groundBackdrop: { enabled: true, style: 'cyclorama', size: 12, roughness: 0.85, color: [0.85, 0.85, 0.87] },
+    },
+    environments: {
+      custom_studio: { proceduralStudio: { style: 'dark' } },
+    },
+    materials: {
+      accent_ring: {
+        preset: 'copper',
+        uvMode: 'cylindrical',
+        anisotropy: 0.45,
+        anisotropyRotation: 0.5,
+      },
+      gradient_orb: {
+        preset: 'velvet',
+        uvMode: 'spherical',
+        sheen: 0.9,
+        sheenRoughness: 0.4,
+        sheenColor: [0.6, 0.7, 0.85],
+      },
+      glass_dome: {
+        preset: 'tinted_glass',
+        attenuationColor: [0.4, 0.8, 0.7],
+        attenuationDistance: 0.5,
+      },
+    },
+  }, { workspaceRoot: PKG_ROOT });
+  assert.equal(validNewFields.valid, true, `Expected valid recipe, got errors: ${JSON.stringify(validNewFields.errors)}`);
+
+  const badNewFields = validateRecipe({
+    model: '/dist/showcase050.glb',
+    render: {
+      groundBackdrop: { enabled: 'yes', style: 'dome', size: -1, roughness: 2, color: [1, 2] },
+    },
+    environments: {
+      bad_studio: { proceduralStudio: { style: 'neon' } },
+    },
+    materials: {
+      m1: {
+        sheen: 1.5,
+        sheenRoughness: -0.1,
+        sheenColor: 'white',
+        anisotropy: 2,
+        anisotropyRotation: 'bad',
+        attenuationColor: [1, 0],
+        attenuationDistance: 0,
+      },
+    },
+  });
+  assert.equal(badNewFields.valid, false);
+  for (const needle of ['groundBackdrop.enabled', 'groundBackdrop.style', 'groundBackdrop.size', 'groundBackdrop.roughness', 'groundBackdrop.color', 'proceduralStudio.style', 'sheen', 'sheenRoughness', 'sheenColor', 'anisotropy', 'anisotropyRotation', 'attenuationColor', 'attenuationDistance']) {
+    assert.ok(
+      badNewFields.errors.some((e) => e.message.includes(needle)),
+      `Expected validation error mentioning "${needle}", got: ${JSON.stringify(badNewFields.errors)}`,
+    );
+  }
+
+  // 13d. Built-in recipes/showcase050.studio.json validates cleanly & prepares cyclorama session with studio_softbox color
+  const studioRecipePath = path.join(PKG_ROOT, 'recipes', 'showcase050.studio.json');
+  const studioSession = await prepareSession({
+    inputPath: studioRecipePath,
+    denoise: false,
+    offline: true,
+  });
+  assert.equal(studioSession.effective.env, 'softbox');
+  assert.equal(studioSession.effective.backdrop, 'cyclorama');
+  assert.equal(studioSession.effective.camera, 'sculta_hero');
+  assert.equal(studioSession.session.recipe.render.groundBackdrop.style, 'cyclorama');
+  assert.deepEqual(
+    studioSession.session.recipe.render.groundBackdrop.color,
+    ENVIRONMENT_PRESETS.studio_softbox.config.defaultBackdropColor,
+  );
+  assert.ok(studioSession.session.recipe.bbox?.diagonal > 0);
+
+  // 13e. CLI --backdrop override (cyclorama with studio_dark picks dark default color; --backdrop none removes backdrop; bogus fails)
+  const darkSess = await prepareSession({
+    inputPath: path.join(PKG_ROOT, 'dist', 'showcase050.glb'),
+    envKey: 'studio_dark',
+    backdrop: 'cyclorama',
+    denoise: false,
+  });
+  assert.equal(darkSess.effective.backdrop, 'cyclorama');
+  assert.deepEqual(
+    darkSess.session.recipe.render.groundBackdrop.color,
+    ENVIRONMENT_PRESETS.studio_dark.config.defaultBackdropColor,
+  );
+
+  const noBgSess = await prepareSession({
+    inputPath: studioRecipePath,
+    backdrop: 'none',
+    denoise: false,
+    offline: true,
+  });
+  assert.equal(noBgSess.effective.backdrop, 'none');
+  assert.equal(noBgSess.session.recipe.render.groundBackdrop, undefined);
+
+  const runCli = async (args) => {
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, ...args], { cwd: PKG_ROOT });
+      return { code: 0, json: JSON.parse(stdout) };
+    } catch (err) {
+      return { code: err.code || 1, json: JSON.parse(err.stdout) };
+    }
+  };
+  const badBackdropCli = await runCli(['init', 'dist/stage.glb', '--backdrop', 'dome', '--json']);
+  assert.notEqual(badBackdropCli.code, 0);
+  assert.equal(badBackdropCli.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+  const presetsCli = await runCli(['presets', '--json']);
+  assert.equal(presetsCli.code, 0);
+  assert.equal(presetsCli.json.data.materials.length, 28);
+  assert.equal(presetsCli.json.data.environments.length, 10);
+  assert.deepEqual(presetsCli.json.data.uvModes, ['auto', 'box', 'cylindrical', 'spherical', 'keep']);
+  assert.deepEqual(presetsCli.json.data.backdropStyles, ['none', 'plane', 'cyclorama']);
+
+  // End-to-end Sculta 0.5.0 model-camera recipe: validate + fetch --offline must accept inherited defaultCamera
+  const studioValCli = await runCli(['validate', 'recipes/showcase050.studio.json', '--json']);
+  assert.equal(studioValCli.code, 0);
+  assert.equal(studioValCli.json.data.valid, true);
 });

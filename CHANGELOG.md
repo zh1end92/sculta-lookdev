@@ -2,6 +2,23 @@
 
 All notable changes to `sculta-lookdev` are documented in this file.
 
+## [1.1.0] - 2026-12-26
+
+### Preview Quality, Studio Staging & Curved UV Upgrade
+- **Shared zero-dependency constants (`lib/core/constants.mjs`)**: Consolidated `VALID_UV_MODES`, `VALID_BACKDROP_STYLES`, `VALID_LIGHT_TYPES`, `VALID_MODEL_LIGHTS`, `VALID_MATERIAL_SOURCES`, and `VALID_MATERIAL_FIELDS` into a single browser-safe module imported by both Node validation and the browser engine.
+- **Native physical PBR extensions & expanded preset catalog (17 → 28 presets)**:
+  - Exposed native `three-gpu-pathtracer` physical material properties in schema validation and engine binding: cloth `sheen` / `sheenRoughness` / `sheenColor`, directional metal `anisotropy` / `anisotropyRotation`, and volumetric glass `attenuationColor` / `attenuationDistance`.
+  - Added 3 pure-code seamless procedural PBR generators (`marble` with organic domain-warped ridged veins, `leather` pebbled Voronoi grain, and `weave` warp/weft textile) and refined `brushed_metal` (strictly periodic seamless micro-brushing) and `cedar_wood` straight-grain walnut controls.
+  - Added 11 curated product/furniture/architecture presets (`plastic_gloss`, `plastic_matte`, `rubber`, `anodized_aluminum`, `chrome`, `copper`, `walnut`, `marble`, `leather`, `velvet`, `tinted_glass`), each supporting both zero-download `procedural` and verified CC0 `polyhaven` sources; upgraded `fabric` (`weave` + `cotton_jersey` + `sheen`) and `brushed_steel` (`anisotropy`).
+- **Photography studio softbox environments & seamless `cyclorama` backdrop**:
+  - Added pure-math 16-bit HDR photography softbox dome generator (`createProceduralStudioEnv` in `lib/engine/procedural-sky.mjs`) with calibrated key/fill/rim/canopy radiometry (`studio_softbox` and `studio_dark`), plus 2 verified CC0 Poly Haven studio HDRI presets (`photo_studio` / `studio_small_08` and `photo_studio_dramatic` / `studio_small_09`), bringing environments from 6 → 10.
+  - Added `render.groundBackdrop.style: "cyclorama"` (auto-anchored at `bbox.min[1]`, sized to model footprint, oriented behind active camera, with wall clearance so overhead/rim lights illuminate flat metallic tops and curved silhouettes cleanly) and CLI `--backdrop none|plane|cyclorama` across `init`, `serve`, and `render`.
+- **Seamless curved-surface UV projection (`cylindrical` & `spherical`)**:
+  - Extended `lib/engine/box-uv.mjs` with `cylindrical` (integer circumferential wrapping, seam-triangle unwrapping, planar top/bottom cap fallback) and `spherical` (integer azimuthal wrapping, seam-triangle unwrapping, polar midpoint stabilization) modes.
+- **Sculta `0.5.0` inherited-camera workflow fix & verification**:
+  - Fixed `prepareSession` and `runFetch` to pass real GLB `inspection` into `validateRecipe` so recipes inheriting Sculta `0.5.0` exported `camera()` nodes (`defaultCamera: "sculta_hero"` without duplicating a `cameras` map) validate and execute cleanly.
+  - Added zero-download studio showcase recipe `recipes/showcase050.studio.json`, expanded deterministic unit tests to 13/13 (`test/core.test.mjs`), and expanded real-GPU smoke tests to 6/6 (`test/gpu-smoke.mjs`) with visual QA verification across light studio, dark studio, velvet/chrome/walnut, and `nobita` architectural regression.
+
 ## [1.0.0] - 2026-12-25
 
 ### Architectural Refactor & Scope Convergence
