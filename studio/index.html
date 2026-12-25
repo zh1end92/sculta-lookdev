@@ -192,8 +192,10 @@ try {
         progFill.style.width = `${pct}%`;
         logHeadless(`denoising: ${pct}%`);
       } else if (ev.stage === 'denoise-error') {
-        stageLabel.textContent = '降噪加载失败（使用原光追）';
-        logHeadless(`denoise-error: ${ev.error}`);
+        stageLabel.textContent = '降噪失败，已自动退回无降噪原图';
+        logHeadless(`warning: denoise fallback (${ev.error})`);
+      } else if (ev.stage === 'warning') {
+        logHeadless(`warning: ${ev.warning}`);
       } else if (ev.stage === 'rendering' && ev.samples) {
         const avg = Math.min(target, Math.round(ev.samples.avg || 0));
         const pct = Math.min(100, Math.round((ev.samples.finished ?? avg / target) * 100));

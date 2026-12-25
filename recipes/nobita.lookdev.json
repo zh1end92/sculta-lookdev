@@ -247,6 +247,14 @@
       "roughness": 0.55,
       "metalness": 0.04
     },
+    "trim": {
+      "polyhaven": "rough_wood",
+      "tileSizeMeters": 1.4,
+      "tint": [0.52, 0.40, 0.30],
+      "normalScale": 0.65,
+      "roughness": 0.72,
+      "metalness": 0.0
+    },
     "win_frame": {
       "polyhaven": "metal_plate",
       "useDiffuse": false,
