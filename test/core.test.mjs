@@ -42,12 +42,23 @@ import {
 } from '../lib/core/recipe.mjs';
 import { applyMetricBoxUVs } from '../lib/engine/box-uv.mjs';
 import { listProceduralMaterials, generateProceduralPbrSet } from '../lib/engine/procedural-materials.mjs';
+import {
+  buildStandardViewCamera,
+  buildTurntableCameras,
+  resolveBatchRenderPlan,
+  resolveBatchOutputPaths,
+} from '../lib/core/views.mjs';
 import { PKG_ROOT, isInsideDir, toWorkspaceUrlPath } from '../lib/runtime/workspace-paths.mjs';
 import { createStudioServer } from '../lib/runtime/server.mjs';
 import { prepareSession } from '../lib/runtime/workflows.mjs';
+import { createLookdevMcpServer } from '../lib/runtime/mcp-server.mjs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.join(PKG_ROOT, 'bin', 'cli.mjs');
+const MCP_PATH = path.join(PKG_ROOT, 'bin', 'mcp.mjs');
 
 /** Packs a glTF 2.0 JSON object + binary buffer into a valid binary `.glb` Buffer. */
 function packGlb(gltfObj, binBuf = Buffer.alloc(0)) {
@@ -1361,4 +1372,315 @@ test('13. v1.1.0 Preview Upgrade: 28 presets, 10 environments, new procedural ge
   const studioValCli = await runCli(['validate', 'recipes/showcase050.studio.json', '--json']);
   assert.equal(studioValCli.code, 0);
   assert.equal(studioValCli.json.data.valid, true);
+});
+
+test('14. v1.2.0 Multi-view & turntable planning, batch output paths, async server IPC & CLI flags', async () => {
+  const bbox = { center: [1, 0.5, -0.5], size: [2, 1, 2], min: [0, 0, -1.5], max: [2, 1, 0.5], diagonal: 3.0 };
+
+  // 14a. Standard views sit at expected compass quadrants around bbox center
+  const front = buildStandardViewCamera('front', bbox);
+  const right = buildStandardViewCamera('right', bbox);
+  const back = buildStandardViewCamera('back', bbox);
+  const left = buildStandardViewCamera('left', bbox);
+  const top = buildStandardViewCamera('top', bbox);
+  assert.ok(front.position[2] > bbox.center[2], 'front must be on +Z side');
+  assert.ok(right.position[0] > bbox.center[0], 'right must be on +X side');
+  assert.ok(back.position[2] < bbox.center[2], 'back must be on -Z side');
+  assert.ok(left.position[0] < bbox.center[0], 'left must be on -X side');
+  assert.ok(top.position[1] > front.position[1], 'top must be elevated above front');
+  assert.deepEqual(front.target, bbox.center);
+
+  // 14b. Turntable ring evenly orbits 360 degrees and validates bounds
+  const ring = buildTurntableCameras(8, bbox, front);
+  assert.equal(ring.keys.length, 8);
+  assert.deepEqual(ring.keys, ['turntable_00', 'turntable_01', 'turntable_02', 'turntable_03', 'turntable_04', 'turntable_05', 'turntable_06', 'turntable_07']);
+  assert.equal(ring.cameras.turntable_00.label, '0°');
+  assert.equal(ring.cameras.turntable_04.label, '180°');
+  // 0° and 180° should sit on opposite sides of center in XZ
+  const d0x = ring.cameras.turntable_00.position[0] - bbox.center[0];
+  const d0z = ring.cameras.turntable_00.position[2] - bbox.center[2];
+  const d4x = ring.cameras.turntable_04.position[0] - bbox.center[0];
+  const d4z = ring.cameras.turntable_04.position[2] - bbox.center[2];
+  assert.ok(Math.abs(d0x + d4x) < 0.02 && Math.abs(d0z + d4z) < 0.02, '0° and 180° turntable shots must oppose each other');
+  assert.throws(() => buildTurntableCameras(1, bbox), (err) => err.code === ERROR_CODES.INVALID_ARGS);
+  assert.throws(() => buildTurntableCameras(37, bbox), (err) => err.code === ERROR_CODES.INVALID_ARGS);
+  assert.throws(() => buildTurntableCameras(3.5, bbox), (err) => err.code === ERROR_CODES.INVALID_ARGS);
+
+  // 14c. resolveBatchRenderPlan aliases, recipe camera reuse, mutual exclusion, duplicates & collisions
+  const sessionRecipe = {
+    cameras: {
+      sculta_hero: { label: 'Sculta Hero', position: [3, 2, 4], target: [1, 0.5, -0.5], fov: 36 },
+      detail: { label: 'Detail', position: [2, 1, 1], target: [1, 0.5, -0.5], fov: 30 },
+    },
+  };
+  assert.equal(resolveBatchRenderPlan({ sessionRecipe, bbox, baseCamKey: 'sculta_hero' }), null);
+
+  const quadPlan = resolveBatchRenderPlan({ views: '4', contactSheet: true, sessionRecipe, bbox, baseCamKey: 'sculta_hero' });
+  assert.equal(quadPlan.batchType, 'views');
+  assert.deepEqual(quadPlan.shots.map((s) => s.key), ['front', 'right', 'back', 'left']);
+  assert.equal(quadPlan.contactSheet, true);
+
+  const hero4Plan = resolveBatchRenderPlan({ views: 'hero4', sessionRecipe, bbox, baseCamKey: 'sculta_hero' });
+  assert.deepEqual(hero4Plan.shots.map((s) => s.key), ['hero', 'right', 'back', 'top']);
+
+  const allPlan = resolveBatchRenderPlan({ views: 'all', sessionRecipe, bbox, baseCamKey: 'sculta_hero' });
+  assert.deepEqual(allPlan.shots.map((s) => s.key), ['sculta_hero', 'detail']);
+  assert.equal(Object.keys(allPlan.extraCameras).length, 0);
+
+  const mixedPlan = resolveBatchRenderPlan({ views: ['sculta_hero', 'back', 'top'], sessionRecipe, bbox, baseCamKey: 'sculta_hero' });
+  assert.deepEqual(mixedPlan.shots.map((s) => s.key), ['sculta_hero', 'back', 'top']);
+  assert.equal(mixedPlan.extraCameras.sculta_hero, undefined, 'existing model camera must not be overwritten');
+  assert.ok(mixedPlan.extraCameras.back && mixedPlan.extraCameras.top);
+
+  assert.throws(
+    () => resolveBatchRenderPlan({ views: '4', turntable: 4, sessionRecipe, bbox, baseCamKey: 'sculta_hero' }),
+    (err) => err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => resolveBatchRenderPlan({ contactSheet: true, sessionRecipe, bbox, baseCamKey: 'sculta_hero' }),
+    (err) => err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => resolveBatchRenderPlan({ views: 'front,bogus_angle', sessionRecipe, bbox, baseCamKey: 'sculta_hero' }),
+    (err) => err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => resolveBatchRenderPlan({ views: 'front,front', sessionRecipe, bbox, baseCamKey: 'sculta_hero' }),
+    (err) => err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => resolveBatchRenderPlan({
+      views: 'cam 1,cam_1',
+      sessionRecipe: { cameras: { 'cam 1': front, cam_1: back } },
+      bbox,
+      baseCamKey: 'cam 1',
+    }),
+    (err) => err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  // 14d. Deterministic output paths for directory vs .png targets
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-batch-'));
+  try {
+    const pngPaths = resolveBatchOutputPaths({
+      outPath: path.join(tmpDir, 'quad_sheet.png'),
+      workspaceRoot: tmpDir,
+      baseName: 'part',
+      batchPlan: quadPlan,
+    });
+    assert.equal(pngPaths.contactSheetPath, path.join(tmpDir, 'quad_sheet.png'));
+    assert.equal(pngPaths.framePaths.front, path.join(tmpDir, 'quad_sheet_front.png'));
+    assert.equal(pngPaths.framePaths.left, path.join(tmpDir, 'quad_sheet_left.png'));
+
+    const dirPaths = resolveBatchOutputPaths({
+      outPath: path.join(tmpDir, 'shots_dir'),
+      workspaceRoot: tmpDir,
+      baseName: 'part',
+      batchPlan: quadPlan,
+    });
+    assert.equal(dirPaths.contactSheetPath, path.join(tmpDir, 'shots_dir', 'contact_sheet.png'));
+    assert.equal(dirPaths.framePaths.back, path.join(tmpDir, 'shots_dir', 'back.png'));
+
+    // 14e. Server async /__save?shot=... and /__done ordering
+    const events = [];
+    const srv = createStudioServer({
+      workspaceRoot: tmpDir,
+      onSave: async (id, buf, shot) => {
+        await new Promise((r) => setTimeout(r, 20));
+        events.push(`save:${id}:${shot}:${buf.length}`);
+      },
+      onDone: (id) => {
+        events.push(`done:${id}`);
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = srv.address();
+      const r1 = await fetch(`http://127.0.0.1:${port}/__save?id=s1&shot=front`, { method: 'POST', body: 'PNG1' });
+      assert.equal(r1.status, 200);
+      const r2 = await fetch(`http://127.0.0.1:${port}/__save?id=s1&shot=__contact_sheet`, { method: 'POST', body: 'SHEET' });
+      assert.equal(r2.status, 200);
+      const r3 = await fetch(`http://127.0.0.1:${port}/__done?id=s1`, { method: 'POST' });
+      assert.equal(r3.status, 200);
+      assert.deepEqual(events, ['save:s1:front:4', 'save:s1:__contact_sheet:5', 'done:s1']);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(() => r()));
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 14f. CLI validation & presets metadata for multi-view/turntable
+  const runCli = async (args) => {
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, ...args], { cwd: PKG_ROOT });
+      return { code: 0, json: JSON.parse(stdout) };
+    } catch (err) {
+      return { code: err.code || 1, json: JSON.parse(err.stdout) };
+    }
+  };
+  const presetsRes = await runCli(['presets', '--json']);
+  assert.equal(presetsRes.code, 0);
+  assert.deepEqual(presetsRes.json.data.standardViews, ['front', 'right', 'back', 'left', 'hero', 'top']);
+  assert.deepEqual(presetsRes.json.data.viewAliases['4'], ['front', 'right', 'back', 'left']);
+  assert.deepEqual(presetsRes.json.data.turntableRange, { min: 2, max: 36 });
+
+  const bareViewsFlag = await runCli(['render', 'dist/stage.glb', '--views', '--json']);
+  assert.notEqual(bareViewsFlag.code, 0);
+  assert.equal(bareViewsFlag.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+  const conflictCli = await runCli(['render', 'dist/stage.glb', '--views', '4', '--turntable', '4', '--no-denoise', '--json']);
+  assert.notEqual(conflictCli.code, 0);
+  assert.equal(conflictCli.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+  const orphanSheetCli = await runCli(['render', 'dist/stage.glb', '--contact-sheet', '--no-denoise', '--json']);
+  assert.notEqual(orphanSheetCli.code, 0);
+  assert.equal(orphanSheetCli.json.error.code, ERROR_CODES.INVALID_ARGS);
+});
+
+test('15. v1.2.0 Official-SDK MCP server: tool schemas, protocol errors, workflow parity & real stdio child process', async () => {
+  // 15a. In-memory official SDK transport tests (all 6 tools + protocol error checks)
+  const server = createLookdevMcpServer();
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-mcp-'));
+  try {
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      'lookdev_fetch',
+      'lookdev_init',
+      'lookdev_inspect',
+      'lookdev_presets',
+      'lookdev_render',
+      'lookdev_validate',
+    ]);
+    const renderTool = listed.tools.find((t) => t.name === 'lookdev_render');
+    assert.ok(renderTool.inputSchema.properties.views);
+    assert.ok(renderTool.inputSchema.properties.turntable);
+    assert.ok(renderTool.inputSchema.properties.contactSheet);
+    assert.ok(renderTool.inputSchema.properties.includeImage);
+    assert.ok(renderTool.inputSchema.properties.materials);
+
+    // Presets tool
+    const presetsCall = await client.callTool({ name: 'lookdev_presets', arguments: {} });
+    assert.ok(!presetsCall.isError);
+    const presetsPayload = JSON.parse(presetsCall.content[0].text);
+    assert.equal(presetsPayload.ok, true);
+    assert.equal(presetsPayload.data.materials.length, 28);
+    assert.equal(presetsPayload.data.environments.length, 10);
+
+    // Inspect tool on bundled Sculta 0.5.0 showcase
+    const inspectCall = await client.callTool({
+      name: 'lookdev_inspect',
+      arguments: { modelPath: path.join(PKG_ROOT, 'dist', 'showcase050.glb') },
+    });
+    assert.ok(!inspectCall.isError);
+    const inspectPayload = JSON.parse(inspectCall.content[0].text);
+    assert.equal(inspectPayload.ok, true);
+    assert.equal(inspectPayload.data.sculta.isSculta, true);
+    assert.ok(inspectPayload.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART));
+
+    // Init + Validate + Fetch (offline procedural) round-trip
+    const draftPath = path.join(tmpDir, 'mcp_draft.json');
+    const initCall = await client.callTool({
+      name: 'lookdev_init',
+      arguments: {
+        modelPath: path.join(PKG_ROOT, 'dist', 'showcase050.glb'),
+        outPath: draftPath,
+        root: PKG_ROOT,
+        env: 'studio_softbox',
+        backdrop: 'cyclorama',
+        materials: { pedestal: 'marble', gear_body: 'anodized_aluminum' },
+        source: 'procedural',
+      },
+    });
+    assert.ok(!initCall.isError);
+    const initPayload = JSON.parse(initCall.content[0].text);
+    assert.equal(initPayload.ok, true);
+    assert.equal(initPayload.data.backdrop, 'cyclorama');
+    assert.deepEqual(initPayload.data.boundMaterials, ['pedestal', 'gear_body']);
+
+    const valCall = await client.callTool({
+      name: 'lookdev_validate',
+      arguments: { recipePath: draftPath, root: PKG_ROOT },
+    });
+    assert.ok(!valCall.isError);
+    assert.equal(JSON.parse(valCall.content[0].text).data.valid, true);
+
+    // Validation failure returns structured isError: true envelope
+    const badRecipe = path.join(tmpDir, 'bad.json');
+    await fsp.writeFile(badRecipe, JSON.stringify({ model: '/dist/showcase050.glb', environment: 'no_such_env' }), 'utf8');
+    const badValCall = await client.callTool({
+      name: 'lookdev_validate',
+      arguments: { recipePath: badRecipe, root: PKG_ROOT },
+    });
+    assert.equal(badValCall.isError, true);
+    const badValPayload = JSON.parse(badValCall.content[0].text);
+    assert.equal(badValPayload.ok, false);
+    assert.equal(badValPayload.error.code, ERROR_CODES.UNKNOWN_PRESET);
+
+    // Render mutual exclusion returns structured business error
+    const conflictRender = await client.callTool({
+      name: 'lookdev_render',
+      arguments: {
+        inputPath: path.join(PKG_ROOT, 'dist', 'stage.glb'),
+        views: '4',
+        turntable: 4,
+        denoise: false,
+      },
+    });
+    assert.equal(conflictRender.isError, true);
+    assert.equal(JSON.parse(conflictRender.content[0].text).error.code, ERROR_CODES.INVALID_ARGS);
+
+    // Fetch missing file returns structured business error
+    const missingFetch = await client.callTool({
+      name: 'lookdev_fetch',
+      arguments: { recipePath: path.join(tmpDir, 'nope.json'), offline: true },
+    });
+    assert.equal(missingFetch.isError, true);
+    assert.equal(JSON.parse(missingFetch.content[0].text).error.code, ERROR_CODES.FILE_NOT_FOUND);
+
+    // Official SDK + Zod input validation intercepts blank strings, out-of-range turntable & unknown tools before business handlers run
+    const blankRes = await client.callTool({ name: 'lookdev_inspect', arguments: { modelPath: '   ' } });
+    assert.equal(blankRes.isError, true);
+    assert.match(blankRes.content[0].text, /Input validation error|Invalid arguments/i);
+    assert.doesNotMatch(blankRes.content[0].text, /ERR_FILE_NOT_FOUND|ENOENT/);
+
+    const rangeRes = await client.callTool({ name: 'lookdev_render', arguments: { inputPath: 'dist/stage.glb', turntable: 99 } });
+    assert.equal(rangeRes.isError, true);
+    assert.match(rangeRes.content[0].text, /Input validation error|Invalid arguments/i);
+
+    const unknownToolRes = await client.callTool({ name: 'lookdev_nonexistent', arguments: {} });
+    assert.equal(unknownToolRes.isError, true);
+    assert.match(unknownToolRes.content[0].text, /not found|unknown/i);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 15b. Real child-process stdio transport launching bin/mcp.mjs
+  const stdioClient = new Client({ name: 'stdio-smoke-client', version: '1.0.0' });
+  const stdioTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [MCP_PATH],
+    cwd: PKG_ROOT,
+  });
+  await stdioClient.connect(stdioTransport);
+  try {
+    const tools = await stdioClient.listTools();
+    assert.equal(tools.tools.length, 6);
+    const res = await stdioClient.callTool({
+      name: 'lookdev_inspect',
+      arguments: { modelPath: path.join(PKG_ROOT, 'dist', 'stage.glb') },
+    });
+    assert.ok(!res.isError);
+    const parsed = JSON.parse(res.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.data.totalTriangles > 0);
+  } finally {
+    await stdioClient.close();
+  }
 });

@@ -22,7 +22,13 @@ sculta-lookdev render model.glb --out preview.png --quality fast --json
 sculta-lookdev render model.glb \
   --mat pedestal=walnut,gear_body=chrome,accent_ring=copper,gradient_orb=velvet,glass_dome=tinted_glass \
   --env studio_softbox --backdrop cyclorama --quality fast --out preview.png --json
+
+# Step 2c (Single-session 4-view 2x2 contact sheet or 360-degree turntable for full spatial verification):
+sculta-lookdev render model.glb --views 4 --contact-sheet --env studio_softbox --backdrop cyclorama --quality fast --out quad.png --json
+sculta-lookdev render model.glb --turntable 8 --contact-sheet --quality fast --out turntable.png --json
 ```
+
+**MCP clients (no shell required)**: run `sculta-lookdev-mcp` (`node bin/mcp.mjs`) to expose `lookdev_presets`, `lookdev_inspect`, `lookdev_init`, `lookdev_validate`, `lookdev_fetch`, and `lookdev_render` (supports `materials` map, `views`, `turntable`, `contactSheet`, and optional `includeImage: true`).
 
 Use `--source polyhaven` with `--mat` to bind CC0 scanned Poly Haven maps instead of zero-download procedural PBR textures (`--source procedural`, default).
 
@@ -57,6 +63,9 @@ Query live metadata anytime via `sculta-lookdev presets --json`.
   - `none` | `plane` (flat ground) | `cyclorama` (seamless curved studio L-sweep auto-anchored to model bottom)
 - **UV projection (`uvMode`)**:
   - `auto` (default — preserves Sculta `box_uv()` / `unwrap()`, projects metric box UV when missing), `box`, `cylindrical` (seamless curved cylinder + planar caps), `spherical` (seamless sphere + stabilized poles), `keep`
+- **Multi-view & turntable (`--views`, `--turntable`, `--contact-sheet`)**:
+  - Standard views: `front`, `right`, `back`, `left`, `hero`, `top` (plus any named model/recipe camera); aliases: `4` / `quad` (`front,right,back,left`), `hero4` (`hero,right,back,top`), `all`
+  - Turntable: `--turntable <2..36>` evenly spaced 360° orbit shots (mutually exclusive with `--views`); add `--contact-sheet` to stitch all shots into one labeled PNG grid inside the same browser session
 - **Quality tiers (`--quality <tier>`)**:
   - `fast`: `800×600`, `8 spp`, OIDN on (default for direct `.glb` previews)
   - `standard`: `1280×900`, `24 spp`, OIDN on (default for `.json` recipes)

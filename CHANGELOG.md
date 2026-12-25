@@ -2,6 +2,20 @@
 
 All notable changes to `sculta-lookdev` are documented in this file.
 
+## [1.2.0] - 2026-12-26
+
+### Official-SDK MCP Server & Single-Session Multi-View / Turntable Batch Rendering
+- **Official-SDK thin MCP server (`bin/mcp.mjs`, `lib/runtime/mcp-server.mjs`)**:
+  - Re-introduced MCP support as a clean one-way facade built on `@modelcontextprotocol/sdk` + `zod` (zero hand-rolled JSON-RPC parsing, zero duplicated validation or cache logic), exposed via the `sculta-lookdev-mcp` binary entry.
+  - Registers 6 structured tools (`lookdev_presets`, `lookdev_inspect`, `lookdev_init`, `lookdev_validate`, `lookdev_fetch`, `lookdev_render`) with read-only/idempotency annotations, Zod non-empty string & range validation, CLI-identical JSON envelopes, explicit `materials` object mapping, and optional inline base64 PNG responses (`includeImage: true`) for MCP clients without local file reads.
+- **Single-session multi-view & 360° turntable batch rendering (`lib/core/views.mjs`, `lib/engine/studio-engine.mjs`, `studio/index.html`, `lib/runtime/server.mjs`, `lib/runtime/workflows.mjs`, `bin/cli.mjs`)**:
+  - Added `--views <spec>` (`4`, `quad`, `hero4`, `all`, or comma-separated standard views `front`/`right`/`back`/`left`/`hero`/`top` & model/recipe cameras), `--turntable <N>` (`2..36` evenly spaced 360° orbit frames), and `--contact-sheet` (zero-dependency browser 2D `<canvas>` labeled grid stitcher).
+  - Reuses one headless WebGPU browser session, compiled path-tracing shaders, and scene BVH across all views (~20s for a 4-view + 2×2 denoised contact sheet on integrated GPUs), with awaited `POST /__save?shot=...` + `POST /__done` disk-flush synchronization.
+  - Added automatic `cyclorama` studio backdrop rotation via `WebGPUPathTracer#updateTransforms()` on camera preset switches so back and side views never clip behind the studio wall (in both interactive `serve` and headless batch `render`).
+- **Verification & presets metadata**:
+  - Exposed `standardViews`, `viewAliases`, and `turntableRange` in `presets --json` (`lib/core/presets.mjs`).
+  - Expanded deterministic tests to 15/15 (`test/core.test.mjs`, including in-memory and real child-process `StdioClientTransport` MCP end-to-end tests) and strict real-GPU smoke tests to 7/7 (`test/gpu-smoke.mjs`, verifying 4-view + 2×2 contact sheet dimensions, cyclorama rotation across all 4 compass views, and repeated OIDN resets).
+
 ## [1.1.0] - 2026-12-26
 
 ### Preview Quality, Studio Staging & Curved UV Upgrade

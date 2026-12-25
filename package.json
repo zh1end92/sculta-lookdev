@@ -1,7 +1,7 @@
 {
   "name": "sculta-lookdev",
-  "version": "1.1.0",
-  "description": "Photorealistic PBR material preview, metric box/curved UV projection, studio softbox/cyclorama staging, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
+  "version": "1.2.0",
+  "description": "Photorealistic PBR material preview, metric box/curved UV projection, studio softbox/cyclorama staging, multi-view/turntable batch rendering, official-SDK MCP server, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -16,7 +16,8 @@
     "node": ">=20"
   },
   "bin": {
-    "sculta-lookdev": "./bin/cli.mjs"
+    "sculta-lookdev": "./bin/cli.mjs",
+    "sculta-lookdev-mcp": "./bin/mcp.mjs"
   },
   "scripts": {
     "test": "node --test test/core.test.mjs",
@@ -38,9 +39,11 @@
     "README.zh-CN.md"
   ],
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "oidn-webgpu": "^0.7.1",
     "three": "^0.187.0",
     "three-gpu-pathtracer": "^0.0.31",
-    "three-mesh-bvh": "^0.10.1"
+    "three-mesh-bvh": "^0.10.1",
+    "zod": "^4.6.7"
   }
 }

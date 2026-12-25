@@ -10,7 +10,7 @@ import {
   runRender,
 } from '../lib/runtime/workflows.mjs';
 
-const BOOL_FLAGS = new Set(['json', 'offline', 'no-denoise', 'help', 'h']);
+const BOOL_FLAGS = new Set(['json', 'offline', 'no-denoise', 'contact-sheet', 'help', 'h']);
 const MULTI_FLAGS = new Set(['mat']);
 const COMMAND_FLAGS = Object.freeze({
   presets: new Set(['json', 'help', 'h']),
@@ -20,7 +20,8 @@ const COMMAND_FLAGS = Object.freeze({
   fetch: new Set(['root', 'res', 'offline', 'json', 'help', 'h']),
   serve: new Set(['port', 'root', 'env', 'camera', 'backdrop', 'mat', 'source', 'res', 'no-denoise', 'offline', 'json', 'help', 'h']),
   render: new Set([
-    'out', 'root', 'env', 'camera', 'backdrop', 'mat', 'source', 'res', 'quality',
+    'out', 'root', 'env', 'camera', 'views', 'turntable', 'contact-sheet',
+    'backdrop', 'mat', 'source', 'res', 'quality',
     'width', 'height', 'samples', 'mode', 'no-denoise', 'offline', 'timeout', 'json', 'help', 'h',
   ]),
 });
@@ -83,14 +84,15 @@ function parsePositiveInt(val, flagName) {
 }
 
 function printHelp() {
-  console.log(`sculta-lookdev v1.1 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
+  console.log(`sculta-lookdev v1.2 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
 
 Usage:
   sculta-lookdev inspect  <model.glb>                 [--json]
   sculta-lookdev presets                              [--json]
-  sculta-lookdev render   <model.glb | recipe.json>   [--out <preview.png>] [--quality fast|standard|high]
+  sculta-lookdev render   <model.glb | recipe.json>   [--out <preview.png | dir>] [--quality fast|standard|high]
                                                       [--mat name=preset,...] [--source procedural|polyhaven]
                                                       [--env <name>] [--camera <name>] [--backdrop none|plane|cyclorama]
+                                                      [--views 4|quad|hero4|all|v1,v2,...] [--turntable N] [--contact-sheet]
                                                       [--res 1k|2k|4k] [--width N] [--height N] [--samples N]
                                                       [--mode pbr|raw] [--no-denoise] [--offline] [--root <dir>] [--json]
   sculta-lookdev serve    <model.glb | recipe.json>   [--port 8788] [--mat name=preset,...] [--source procedural|polyhaven]
@@ -101,6 +103,7 @@ Usage:
                                                       [--source procedural|polyhaven] [--res 1k|2k|4k] [--root <dir>] [--json]
   sculta-lookdev validate <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
   sculta-lookdev fetch    <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
+  sculta-lookdev-mcp                                  (Official-SDK stdio MCP server)
 `);
 }
 
@@ -158,6 +161,8 @@ async function main() {
       }
       console.log(`\nUV modes: ${res.data.uvModes.join(', ')}`);
       console.log(`Backdrop styles: ${res.data.backdropStyles.join(', ')}`);
+      console.log(`Standard views: ${res.data.standardViews.join(', ')} (aliases: ${Object.keys(res.data.viewAliases).join(', ')}, all)`);
+      console.log(`Turntable steps: ${res.data.turntableRange.min}..${res.data.turntableRange.max}`);
     }
     return;
   }
@@ -285,12 +290,22 @@ async function main() {
 
   if (cmd === 'render') {
     const targetPath = requireTarget(cmd, target);
+    if (flags.views === true) {
+      throw new LookdevError(
+        ERROR_CODES.INVALID_ARGS,
+        'Flag --views requires a view preset ("4", "quad", "hero4", "all") or comma-separated view/camera names.',
+        { hint: 'Examples: --views 4 | --views hero4 | --views front,right,back,left | --views all' },
+      );
+    }
     const res = await runRender({
       inputPath: targetPath,
       root: flags.root,
       outPath: flags.out,
       envKey: flags.env || '',
       camKey: flags.camera || '',
+      views: flags.views,
+      turntable: flags.turntable !== undefined ? parsePositiveInt(flags.turntable, 'turntable') : undefined,
+      contactSheet: Boolean(flags['contact-sheet']),
       backdrop: flags.backdrop,
       matFlag: flags.mat,
       materialSource: flags.source,
@@ -302,7 +317,7 @@ async function main() {
       mode: flags.mode || 'pbr',
       denoise: flags['no-denoise'] ? false : undefined,
       offline: Boolean(flags.offline),
-      timeoutSec: parsePositiveInt(flags.timeout, 'timeout') || 180,
+      timeoutSec: parsePositiveInt(flags.timeout, 'timeout'),
       onProgress: (m) => { if (!asJson) console.log(`  - ${m}`); },
       onLog: (m) => { if (!asJson) console.log(`  [gpu] ${m}`); },
     });
@@ -310,9 +325,21 @@ async function main() {
       console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
     } else {
       const d = res.data;
-      console.log(
-        `[sculta-lookdev] OK (${d.durationSec}s, ${d.width}x${d.height} @ ${d.samples} spp, quality=${d.quality}) -> ${d.outPath} (${(d.bytes / 1024).toFixed(1)} KB)`,
-      );
+      if (d.batch) {
+        console.log(
+          `[sculta-lookdev] OK (${d.durationSec}s, ${d.frameCount} views, ${d.width}x${d.height} @ ${d.samples} spp, quality=${d.quality})`,
+        );
+        for (const f of d.frames) {
+          console.log(`  - ${f.view.padEnd(14)} -> ${f.outPath} (${(f.bytes / 1024).toFixed(1)} KB)`);
+        }
+        if (d.contactSheetPath) {
+          console.log(`  - contact_sheet  -> ${d.contactSheetPath} (${(d.contactSheetBytes / 1024).toFixed(1)} KB)`);
+        }
+      } else {
+        console.log(
+          `[sculta-lookdev] OK (${d.durationSec}s, ${d.width}x${d.height} @ ${d.samples} spp, quality=${d.quality}) -> ${d.outPath} (${(d.bytes / 1024).toFixed(1)} KB)`,
+        );
+      }
       for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
     }
     return;

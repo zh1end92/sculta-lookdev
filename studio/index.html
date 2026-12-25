@@ -189,18 +189,136 @@ function reportError(err) {
 }
 
 let uploaded = false;
-async function uploadHeadlessRender(studio) {
-  if (uploaded || !headless || !saveId) return;
-  uploaded = true;
-  logHeadless('capturing PNG from WebGPU canvas...');
-  const blob = await studio.capturePngBlob();
-  // Stop render loop and release WebGPU resources before Node tears down the browser process
-  stopHeadlessStudio(studio);
-  await fetch(`/__save?id=${encodeURIComponent(saveId)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'image/png' },
-    body: blob,
+let capturingShot = false;
+let batchIndex = 0;
+const capturedShots = [];
+
+async function composeContactSheetBlob(shots, tileWidth, tileHeight) {
+  const count = shots.length;
+  const cols = Math.ceil(Math.sqrt(count));
+  const rows = Math.ceil(count / cols);
+  const gap = 8;
+  const canvas = document.createElement('canvas');
+  canvas.width = cols * tileWidth + (cols + 1) * gap;
+  canvas.height = rows * tileHeight + (rows + 1) * gap;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#12151a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const fontSize = Math.max(14, Math.round(tileHeight * 0.032));
+  ctx.font = `600 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+
+  for (let i = 0; i < count; i++) {
+    const { label, blob } = shots[i];
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = gap + col * (tileWidth + gap);
+    const y = gap + row * (tileHeight + gap);
+    const bmp = await createImageBitmap(blob);
+    try {
+      ctx.drawImage(bmp, x, y, tileWidth, tileHeight);
+    } finally {
+      bmp.close();
+    }
+    const text = String(label || '');
+    const padX = Math.round(fontSize * 0.6);
+    const badgeH = Math.round(fontSize * 1.6);
+    const badgeW = Math.ceil(ctx.measureText(text).width) + padX * 2;
+    ctx.fillStyle = 'rgba(18, 22, 29, 0.78)';
+    ctx.fillRect(x + 10, y + 10, badgeW, badgeH);
+    ctx.fillStyle = '#eef2f6';
+    ctx.fillText(text, x + 10 + padX, y + 10 + badgeH / 2);
+  }
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Failed to encode contact sheet PNG blob'));
+    }, 'image/png');
   });
+}
+
+async function uploadHeadlessRender(studio) {
+  if (uploaded || capturingShot || !headless || !saveId) return;
+
+  if (!studio.batch || !Array.isArray(studio.batch.shots) || studio.batch.shots.length === 0) {
+    uploaded = true;
+    logHeadless('capturing PNG from WebGPU canvas...');
+    const blob = await studio.capturePngBlob();
+    // Stop render loop and release WebGPU resources before Node tears down the browser process
+    stopHeadlessStudio(studio);
+    const res = await fetch(`/__save?id=${encodeURIComponent(saveId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: blob,
+    });
+    if (!res.ok) throw new Error(`Failed to upload PNG (HTTP ${res.status})`);
+    return;
+  }
+
+  capturingShot = true;
+  const shots = studio.batch.shots;
+  const shot = shots[batchIndex];
+  if (!shot) {
+    capturingShot = false;
+    return;
+  }
+
+  logHeadless(`capturing shot ${batchIndex + 1}/${shots.length} (${shot.key})...`);
+  const blob = await studio.capturePngBlob();
+  const saveRes = await fetch(
+    `/__save?id=${encodeURIComponent(saveId)}&shot=${encodeURIComponent(shot.key)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: blob,
+    },
+  );
+  if (!saveRes.ok) {
+    throw new Error(`Failed to save shot "${shot.key}" (HTTP ${saveRes.status})`);
+  }
+
+  if (studio.batch.contactSheet) {
+    capturedShots.push({ key: shot.key, label: shot.label || shot.key, blob });
+  }
+
+  batchIndex += 1;
+  if (batchIndex < shots.length) {
+    const nextShot = shots[batchIndex];
+    logState.lastAvg = -1;
+    logHeadless(`switching camera -> ${nextShot.key} (${batchIndex + 1}/${shots.length})`);
+    studio.setCameraPreset(nextShot.key);
+    capturingShot = false;
+    return;
+  }
+
+  uploaded = true;
+  const tileW = widthParam || studio.renderer?.domElement?.width || 800;
+  const tileH = heightParam || studio.renderer?.domElement?.height || 600;
+  stopHeadlessStudio(studio);
+
+  if (studio.batch.contactSheet) {
+    logHeadless(`composing ${shots.length}-view contact sheet...`);
+    const sheetBlob = await composeContactSheetBlob(capturedShots, tileW, tileH);
+    capturedShots.length = 0;
+    const sheetRes = await fetch(
+      `/__save?id=${encodeURIComponent(saveId)}&shot=__contact_sheet`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: sheetBlob,
+      },
+    );
+    if (!sheetRes.ok) {
+      throw new Error(`Failed to save contact sheet (HTTP ${sheetRes.status})`);
+    }
+  }
+
+  const doneRes = await fetch(`/__done?id=${encodeURIComponent(saveId)}`, { method: 'POST' });
+  if (!doneRes.ok) {
+    throw new Error(`Failed to finalize batch render (HTTP ${doneRes.status})`);
+  }
 }
 
 const logState = { lastAvg: -1 };
