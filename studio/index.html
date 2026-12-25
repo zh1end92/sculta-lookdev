@@ -113,7 +113,7 @@
 <script type="module">
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { ScultaLookdevStudio } from '/sculta-lookdev/lib/lookdev-engine.mjs';
-import { formatProgressEvent } from '/sculta-lookdev/lib/progress-ui.mjs';
+import { applyProgressToUi } from '/sculta-lookdev/lib/progress-ui.mjs';
 
 const qs = new URLSearchParams(location.search);
 const recipeUrl = qs.get('recipe') || '/sculta-lookdev/recipes/nobita.lookdev.json';
@@ -170,7 +170,7 @@ async function uploadHeadlessRender(studio) {
   });
 }
 
-let lastLoggedAvg = -1;
+const logState = { lastAvg: -1 };
 try {
   logHeadless('page loaded, starting ScultaLookdevStudio');
   const studio = new ScultaLookdevStudio({
@@ -184,22 +184,14 @@ try {
       logHeadless(`status: ${text}`);
     },
     onProgress: (ev) => {
-      const ui = formatProgressEvent(ev, studio);
-      if (!ui) return;
-      if (ui.stageText) stageLabel.textContent = ui.stageText;
-      if (ui.sampleText) sampleLabel.textContent = ui.sampleText;
-      if (ui.percent !== undefined) progFill.style.width = `${ui.percent}%`;
-      if (ui.avg !== undefined) {
-        if (ui.avg >= lastLoggedAvg + 4 || ui.avg === 1) {
-          lastLoggedAvg = ui.avg;
-          logHeadless(`rendering: ${ui.avg}/${ui.target} spp (${ui.sps} spp/s)`);
-        }
-      } else if (ui.log) {
-        logHeadless(ui.log);
-      }
-      if (ui.isComplete) {
-        uploadHeadlessRender(studio).catch(reportError);
-      }
+      applyProgressToUi(ev, studio, {
+        stageLabel,
+        sampleLabel,
+        progFill,
+        logState,
+        onLog: logHeadless,
+        onComplete: () => uploadHeadlessRender(studio).catch(reportError),
+      });
     },
   });
 

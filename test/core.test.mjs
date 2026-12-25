@@ -10,16 +10,18 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 import { inspectGlbFile, inspectGlbBuffer } from '../lib/glb-inspect.mjs';
-import { resolveLoadedMeshMaterialKey } from '../lib/constants.mjs';
+import { resolveLoadedMeshMaterialKey, resolveOidnWeightSpec } from '../lib/constants.mjs';
 import { matchMaterialPreset, generateRecipeFromGlb } from '../lib/material-presets.mjs';
 import { validateRecipe } from '../lib/recipe-validate.mjs';
 import { applyMetricBoxUVs } from '../lib/box-uv.mjs';
 import { verifyMagicBytes, fetchTextureAsset, fetchHdriAsset, resolveRecipeAssets } from '../lib/polyhaven.mjs';
 import { fetchOidnWeights, sha256Hex, WEIGHT_SOURCES } from '../lib/oidn.mjs';
 import { buildStaticBundle } from '../lib/builder.mjs';
-import { toWorkspaceUrlPath, isInsideDir, resolveCacheDir, runServe } from '../lib/commands.mjs';
+import { toWorkspaceUrlPath, isInsideDir, runServe } from '../lib/commands.mjs';
 import {
+  DEFAULT_BUILD_RESOLUTION,
   getEffectiveResolution,
+  getAssetCacheDir,
   getAssetCacheUrl,
   getOidnBaseUrl,
   getOidnProfileForRecipe,
@@ -155,7 +157,7 @@ test('inspectGlbBuffer supports TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN, unnamed
   assert.equal(fanRes.totalTriangles, 2);
   assert.ok(Math.abs(fanRes.materials[0].area - 4.0) < 1e-5);
 
-  // 4) Two distinct unnamed materials on the SAME mesh must NOT merge
+  // 4) Unnamed material[0] + explicit material[1].name = "material_0" must NEVER collide
   const twoMatPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0, 3, 0, 0, 5, 0, 0, 3, 2, 0]);
   const twoMatBuf = packGlb(
     {
@@ -174,7 +176,7 @@ test('inspectGlbBuffer supports TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN, unnamed
       ],
       materials: [
         { pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] } },
-        { pbrMetallicRoughness: { baseColorFactor: [0, 0, 1, 1] } },
+        { name: 'material_0', pbrMetallicRoughness: { baseColorFactor: [0, 0, 1, 1] } },
       ],
       buffers: [{ byteLength: twoMatPos.byteLength }],
       bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: twoMatPos.byteLength }],
@@ -189,20 +191,46 @@ test('inspectGlbBuffer supports TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN, unnamed
   assert.equal(twoMatRes.materials.length, 2);
   assert.deepEqual(
     twoMatRes.materials.map((m) => m.name).sort(),
-    ['material_0', 'material_1'],
+    ['@mat:0', 'material_0'],
   );
   assert.ok(twoMatRes.materials.every((m) => Math.abs(m.area - 2.0) < 1e-5));
 
-  // Round-trip the EXACT same unnamed-material GLB through real Three.js GLTFLoader:
-  // runtime keys MUST match inspector keys 100% despite GLTFLoader suffixing mesh names
   const loader = new GLTFLoader();
-  const ab = twoMatBuf.buffer.slice(twoMatBuf.byteOffset, twoMatBuf.byteOffset + twoMatBuf.byteLength);
-  const parsedGltf = await new Promise((resolve, reject) => loader.parse(ab, '', resolve, reject));
-  const runtimeKeys = [];
-  parsedGltf.scene.traverse((obj) => {
-    if (obj.isMesh) runtimeKeys.push(resolveLoadedMeshMaterialKey(obj, parsedGltf.parser));
-  });
-  assert.deepEqual(runtimeKeys.sort(), ['material_0', 'material_1']);
+  const parseWithThree = async (buf) => {
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    const gltf = await new Promise((resolve, reject) => loader.parse(ab, '', resolve, reject));
+    const keys = [];
+    gltf.scene.traverse((obj) => {
+      if (obj.isMesh) keys.push(resolveLoadedMeshMaterialKey(obj, gltf.parser));
+    });
+    return keys.sort();
+  };
+  assert.deepEqual(await parseWithThree(twoMatBuf), ['@mat:0', 'material_0']);
+
+  // 4b) Unassigned primitives (no `material` field) on BOTH fully unnamed node/mesh AND "House Node.001"
+  const unassignedPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]);
+  const makeUnassignedGlb = (nodeName) =>
+    packGlb(
+      {
+        asset: { version: '2.0' },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [nodeName ? { name: nodeName, mesh: 0 } : { mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: unassignedPos.byteLength }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: unassignedPos.byteLength }],
+        accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [2, 2, 0] }],
+      },
+      Buffer.from(unassignedPos.buffer),
+    );
+
+  const anonUnassigned = makeUnassignedGlb(null);
+  assert.deepEqual(inspectGlbBuffer(anonUnassigned, 'anon.glb').materials.map((m) => m.name), ['@mesh:0:prim:0']);
+  assert.deepEqual(await parseWithThree(anonUnassigned), ['@mesh:0:prim:0']);
+
+  const dottedUnassigned = makeUnassignedGlb('House Node.001');
+  assert.deepEqual(inspectGlbBuffer(dottedUnassigned, 'dotted.glb').materials.map((m) => m.name), ['@mesh:0:prim:0']);
+  assert.deepEqual(await parseWithThree(dottedUnassigned), ['@mesh:0:prim:0']);
 
   // 5) Draco-compressed GLB rejected explicitly
   const dracoBuf = packGlb({
@@ -279,6 +307,7 @@ test('generateRecipeFromGlb and validateRecipe catch schema errors, non-finite v
     uvMode: 'invalid_mode',
     defaultEnvironment: 'missing_env',
     defaultCamera: 'hero',
+    render: { oidnWeights: 'unknown_weights.tza' },
     environments: { afternoon: {} },
     cameras: {
       hero: { position: [1, Number.NaN, 3], target: ['0', 0, 0], fov: 200 },
@@ -293,6 +322,7 @@ test('generateRecipeFromGlb and validateRecipe catch schema errors, non-finite v
   const badRes = validateRecipe(badRecipe, { workspaceRoot: PKG_ROOT, glbInspection: stage });
   assert.equal(badRes.valid, false);
   assert.ok(badRes.errors.some((e) => e.includes('uvMode')));
+  assert.ok(badRes.errors.some((e) => e.includes('oidnWeights')));
   assert.ok(badRes.errors.some((e) => e.includes('defaultEnvironment')));
   assert.ok(badRes.errors.some((e) => e.includes('position') && e.includes('3 finite numbers')));
   assert.ok(badRes.errors.some((e) => e.includes('target') && e.includes('3 finite numbers')));
@@ -435,15 +465,20 @@ test('workspace URL path resolution rejects out-of-root and cross-drive Windows 
     assert.throws(() => toWorkspaceUrlPath(root, otherDrive), /outside workspace root|different drive/i);
   }
 
-  assert.equal(resolveCacheDir(root, undefined), path.join(root, 'cache'));
-  assert.equal(resolveCacheDir(root, '2k'), path.join(root, 'cache'));
-  assert.equal(resolveCacheDir(root, '1k'), path.join(root, 'cache-1k'));
+  assert.equal(getAssetCacheDir(root, undefined), path.join(root, 'cache'));
+  assert.equal(getAssetCacheDir(root, '2k'), path.join(root, 'cache'));
+  assert.equal(getAssetCacheDir(root, '1k'), path.join(root, 'cache-1k'));
+  assert.equal(DEFAULT_BUILD_RESOLUTION, '1k');
   assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, undefined), '1k');
   assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, '2k'), '2k');
   assert.equal(getAssetCacheUrl('1k'), '/sculta-lookdev/cache-1k');
   assert.equal(getOidnBaseUrl(), '/sculta-lookdev/cache');
+  assert.deepEqual(resolveOidnWeightSpec('small'), { profile: 'small', file: WEIGHT_SOURCES.small.file, isKnown: true });
+  assert.deepEqual(resolveOidnWeightSpec(WEIGHT_SOURCES.small.file), { profile: 'small', file: WEIGHT_SOURCES.small.file, isKnown: true });
+  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: 'small' } }), 'small');
   assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.small.file } }), 'small');
   assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.balanced.file } }), 'balanced');
+  assert.throws(() => getOidnProfileForRecipe({ render: { oidnWeights: 'bogus.tza' } }), /Unsupported render\.oidnWeights/);
 });
 
 test('serve --res 1k separates texture cacheBase from oidnBase so OIDN weights never 404', async () => {
@@ -459,6 +494,8 @@ test('serve --res 1k separates texture cacheBase from oidnBase so OIDN weights n
     assert.equal(parsed.searchParams.get('oidnBase'), '/sculta-lookdev/cache');
 
     const { port } = server.address();
+    const studioRes = await fetch(`http://127.0.0.1:${port}/sculta-lookdev/studio/index.html`);
+    assert.equal(studioRes.status, 200);
     const oidnPath = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file);
     if (fs.existsSync(oidnPath)) {
       const r = await fetch(`http://127.0.0.1:${port}${parsed.searchParams.get('oidnBase')}/oidn/${WEIGHT_SOURCES.balanced.file}`);
@@ -513,9 +550,11 @@ test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-e
     assert.equal(resolved.textures.demo_wall.resolution, '1k');
     assert.equal(resolved.hdris.demo_sky.resolution, '1k');
 
-    // 2) Full offline buildStaticBundle (missing OIDN must fail cleanly; when OIDN cached locally, full bundle succeeds)
+    // 2) Full offline buildStaticBundle: ALWAYS executes even on a clean fresh clone (no cache skip!)
+    // First verify real fetchOidnWeights fails offline when OIDN is missing
     const recipePath = path.join(tmpRoot, 'ph.json');
-    await fsp.writeFile(recipePath, JSON.stringify(phRecipe, null, 2));
+    const phRecipeWithSmallAlias = { ...phRecipe, render: { oidnWeights: 'small' } };
+    await fsp.writeFile(recipePath, JSON.stringify(phRecipeWithSmallAlias, null, 2));
     await assert.rejects(
       () =>
         buildStaticBundle({
@@ -529,54 +568,75 @@ test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-e
       /Offline mode.*OIDN/i,
     );
 
-    const localOidn = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file);
-    if (fs.existsSync(localOidn)) {
-      // 2a) True Poly Haven 1K offline buildStaticBundle SUCCESS path (with staged 1K textures + HDRI + OIDN)
-      await fsp.mkdir(path.join(tmpRoot, 'cache', 'oidn'), { recursive: true });
-      await fsp.copyFile(localOidn, path.join(tmpRoot, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file));
-      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-      await fsp.symlink(path.join(PKG_ROOT, 'lib'), path.join(tmpRoot, 'lib'), linkType);
-      await fsp.symlink(path.join(PKG_ROOT, 'node_modules'), path.join(tmpRoot, 'node_modules'), linkType);
+    // Then run the FULL Poly Haven 1K offline bundle build unconditionally (staging real OIDN if cached, else deterministic stub)
+    await fsp.mkdir(path.join(tmpRoot, 'cache', 'oidn'), { recursive: true });
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await fsp.symlink(path.join(PKG_ROOT, 'lib'), path.join(tmpRoot, 'lib'), linkType);
+    await fsp.symlink(path.join(PKG_ROOT, 'node_modules'), path.join(tmpRoot, 'node_modules'), linkType);
 
-      const phOut = path.join(tmpRoot, 'deploy-ph-1k');
-      const phStats = await buildStaticBundle({
-        pkgRoot: tmpRoot,
-        workspaceRoot: tmpRoot,
-        recipePath,
-        outDir: phOut,
-        resolution: '1k',
-        offline: true,
+    const localSmallOidn = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.small.file);
+    const targetSmallOidn = path.join(tmpRoot, 'cache', 'oidn', WEIGHT_SOURCES.small.file);
+    let oidnFetcher = fetchOidnWeights;
+    if (fs.existsSync(localSmallOidn)) {
+      await fsp.copyFile(localSmallOidn, targetSmallOidn);
+    } else {
+      await fsp.writeFile(targetSmallOidn, Buffer.alloc(1024, 0x55));
+      oidnFetcher = async (_dir, profile) => ({
+        profile,
+        file: WEIGHT_SOURCES[profile].file,
+        path: targetSmallOidn,
+        bytes: 1024,
+        sha256: WEIGHT_SOURCES[profile].sha256,
+        cached: true,
+        verified: true,
       });
-      assert.equal(phStats.textureCount, 1);
-      assert.equal(phStats.hdriCount, 1);
-      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'textures', 'demo_wall', 'diffuse.jpg')));
-      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'hdris', 'demo_sky', 'demo_sky_1k.hdr')));
-      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'oidn', WEIGHT_SOURCES.balanced.file)));
-      assert.ok(fs.existsSync(path.join(phOut, 'lib', 'progress-ui.mjs')));
-      const portableIndex = JSON.parse(await fsp.readFile(path.join(phOut, 'assets', 'resolved-assets.json'), 'utf8'));
-      assert.deepEqual(Object.keys(portableIndex).sort(), ['hdris', 'textures']);
-
-      // 2b) Pure procedural offline buildStaticBundle
-      const procOut = path.join(tmpRoot, 'deploy-proc');
-      const procRecipePath = path.join(tmpRoot, 'proc.json');
-      const inspected = await inspectGlbFile(glbPath);
-      const { recipe: procRecipe } = generateRecipeFromGlb(inspected, { modelUrl: '/dist/fixture.glb', source: 'procedural' });
-      await fsp.writeFile(procRecipePath, JSON.stringify(procRecipe, null, 2));
-
-      const stats = await buildStaticBundle({
-        pkgRoot: PKG_ROOT,
-        workspaceRoot: tmpRoot,
-        recipePath: procRecipePath,
-        outDir: procOut,
-        resolution: '1k',
-        offline: true,
-      });
-      assert.ok(stats.fileCount > 100);
-      assert.equal(stats.textureCount, 0);
-      assert.ok(fs.existsSync(path.join(procOut, 'lib', 'constants.mjs')));
-      assert.ok(fs.existsSync(path.join(procOut, 'lib', 'progress-ui.mjs')));
-      assert.ok(fs.existsSync(path.join(procOut, 'assets', 'oidn', WEIGHT_SOURCES.balanced.file)));
     }
+
+    const phOut = path.join(tmpRoot, 'deploy-ph-1k');
+    const phStats = await buildStaticBundle({
+      pkgRoot: tmpRoot,
+      workspaceRoot: tmpRoot,
+      recipePath,
+      outDir: phOut,
+      resolution: '1k',
+      offline: true,
+      oidnFetcher,
+    });
+    assert.equal(phStats.textureCount, 1);
+    assert.equal(phStats.hdriCount, 1);
+    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'textures', 'demo_wall', 'diffuse.jpg')));
+    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'hdris', 'demo_sky', 'demo_sky_1k.hdr')));
+    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'oidn', WEIGHT_SOURCES.small.file)));
+    assert.ok(fs.existsSync(path.join(phOut, 'lib', 'constants.mjs')));
+    assert.ok(fs.existsSync(path.join(phOut, 'lib', 'progress-ui.mjs')));
+    const portableIndex = JSON.parse(await fsp.readFile(path.join(phOut, 'assets', 'resolved-assets.json'), 'utf8'));
+    assert.deepEqual(Object.keys(portableIndex).sort(), ['hdris', 'textures']);
+    // Alias "small" MUST be normalized to the real .tza filename inside built recipe.json
+    const builtPhRecipe = JSON.parse(await fsp.readFile(path.join(phOut, 'recipe.json'), 'utf8'));
+    assert.equal(builtPhRecipe.render.oidnWeights, WEIGHT_SOURCES.small.file);
+
+    // 2b) Pure procedural offline buildStaticBundle (always executes)
+    const procOut = path.join(tmpRoot, 'deploy-proc');
+    const procRecipePath = path.join(tmpRoot, 'proc.json');
+    const inspected = await inspectGlbFile(glbPath);
+    const { recipe: procRecipe } = generateRecipeFromGlb(inspected, { modelUrl: '/dist/fixture.glb', source: 'procedural' });
+    procRecipe.render.oidnWeights = 'small';
+    await fsp.writeFile(procRecipePath, JSON.stringify(procRecipe, null, 2));
+
+    const stats = await buildStaticBundle({
+      pkgRoot: tmpRoot,
+      workspaceRoot: tmpRoot,
+      recipePath: procRecipePath,
+      outDir: procOut,
+      resolution: '1k',
+      offline: true,
+      oidnFetcher,
+    });
+    assert.ok(stats.fileCount > 100);
+    assert.equal(stats.textureCount, 0);
+    assert.ok(fs.existsSync(path.join(procOut, 'lib', 'constants.mjs')));
+    assert.ok(fs.existsSync(path.join(procOut, 'lib', 'progress-ui.mjs')));
+    assert.ok(fs.existsSync(path.join(procOut, 'assets', 'oidn', WEIGHT_SOURCES.small.file)));
   } finally {
     await fsp.unlink(path.join(tmpRoot, 'lib')).catch(() => {});
     await fsp.unlink(path.join(tmpRoot, 'node_modules')).catch(() => {});
@@ -715,7 +775,13 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
       method: 'tools/call',
       params: { name: 'lookdev_render', arguments: { recipePath: recipeOut, outPath: path.join(tmpRoot, 'a.png'), samples: 'bad' } }, // wrong type -> -32602
     });
-    await waitCount(14);
+    sendJson({
+      jsonrpc: '2.0',
+      id: 27,
+      method: 'tools/call',
+      params: { name: 'lookdev_validate', arguments: { recipePath: '   ' } }, // whitespace-only string -> -32602
+    });
+    await waitCount(15);
 
     assert.equal(messages[8].result.isError, false); // validate success
     assert.equal(messages[9].result.isError, true); // execution error: offline fetch missing asset
@@ -723,6 +789,7 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
     assert.equal(messages[11].error.code, -32602); // protocol error: missing outPath
     assert.equal(messages[12].error.code, -32602); // protocol error: unknown tool
     assert.equal(messages[13].error.code, -32602); // protocol error: samples wrong type
+    assert.equal(messages[14].error.code, -32602); // protocol error: whitespace-only recipePath
   } finally {
     child.kill();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

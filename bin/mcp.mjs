@@ -17,9 +17,9 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        modelPath: { type: 'string', description: 'Path to .glb model file' },
-        outPath: { type: 'string', description: 'Destination path for generated recipe JSON' },
-        root: { type: 'string', description: 'Workspace root directory (default: package root or model parent)' },
+        modelPath: { type: 'string', minLength: 1, description: 'Path to .glb model file' },
+        outPath: { type: 'string', minLength: 1, description: 'Destination path for generated recipe JSON' },
+        root: { type: 'string', minLength: 1, description: 'Workspace root directory (default: package root or model parent)' },
         source: { type: 'string', enum: ['polyhaven', 'procedural'], description: 'Material backend (default: polyhaven)' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Default Poly Haven resolution' },
       },
@@ -32,8 +32,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        recipePath: { type: 'string', description: 'Path to recipe JSON' },
-        root: { type: 'string', description: 'Workspace root directory' },
+        recipePath: { type: 'string', minLength: 1, description: 'Path to recipe JSON' },
+        root: { type: 'string', minLength: 1, description: 'Workspace root directory' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional resolution cache to verify' },
         offline: { type: 'boolean', description: 'Verify cached assets and OIDN SHA-256 offline' },
       },
@@ -46,7 +46,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        recipePath: { type: 'string', description: 'Path to recipe JSON' },
+        recipePath: { type: 'string', minLength: 1, description: 'Path to recipe JSON' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional resolution override (e.g. 1k before offline build)' },
         offline: { type: 'boolean', description: 'Verify local cache only without network calls' },
       },
@@ -59,14 +59,14 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        recipePath: { type: 'string', description: 'Path to recipe JSON' },
-        outPath: { type: 'string', description: 'Destination PNG path' },
-        root: { type: 'string', description: 'Workspace root directory' },
+        recipePath: { type: 'string', minLength: 1, description: 'Path to recipe JSON' },
+        outPath: { type: 'string', minLength: 1, description: 'Destination PNG path' },
+        root: { type: 'string', minLength: 1, description: 'Workspace root directory' },
         camera: { type: 'string', description: 'Camera preset key from recipe' },
         env: { type: 'string', description: 'Environment preset key from recipe' },
-        samples: { type: 'integer', description: 'Target samples per pixel (default: 24)' },
-        width: { type: 'integer', description: 'Image width in pixels (default: 1280)' },
-        height: { type: 'integer', description: 'Image height in pixels (default: 900)' },
+        samples: { type: 'integer', minimum: 1, description: 'Target samples per pixel (default: 24)' },
+        width: { type: 'integer', minimum: 1, description: 'Image width in pixels (default: 1280)' },
+        height: { type: 'integer', minimum: 1, description: 'Image height in pixels (default: 900)' },
         mode: { type: 'string', enum: ['pbr', 'raw'], description: 'Material mode (default: pbr)' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional cache resolution override' },
         denoise: { type: 'boolean', description: 'Enable Intel OIDN WebGPU denoiser (default: true)' },
@@ -80,9 +80,9 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        recipePath: { type: 'string', description: 'Path to recipe JSON' },
-        outDir: { type: 'string', description: 'Output directory for static site' },
-        root: { type: 'string', description: 'Workspace root directory' },
+        recipePath: { type: 'string', minLength: 1, description: 'Path to recipe JSON' },
+        outDir: { type: 'string', minLength: 1, description: 'Output directory for static site' },
+        root: { type: 'string', minLength: 1, description: 'Workspace root directory' },
         resolution: { type: 'string', enum: ['1k', '2k'], description: 'Texture/HDRI resolution (default: 1k)' },
         offline: { type: 'boolean', description: 'Require assets to exist in local cache without network' },
       },
@@ -119,21 +119,32 @@ function validateToolParams(name, args) {
   const actual = args || {};
   const schema = tool.inputSchema || {};
   for (const reqKey of schema.required || []) {
-    if (actual[reqKey] === undefined || actual[reqKey] === null || actual[reqKey] === '') {
+    const val = actual[reqKey];
+    if (val === undefined || val === null || (typeof val === 'string' && !val.trim())) {
       throw new JsonRpcProtocolError(-32602, `Invalid params: missing required argument "${reqKey}"`);
     }
   }
   for (const [key, prop] of Object.entries(schema.properties || {})) {
     const val = actual[key];
     if (val === undefined) continue;
-    if (prop.type === 'string' && typeof val !== 'string') {
-      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a string`);
+    if (prop.type === 'string') {
+      if (typeof val !== 'string') {
+        throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a string`);
+      }
+      if (prop.minLength && val.trim().length < prop.minLength) {
+        throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a non-empty string`);
+      }
     }
     if (prop.type === 'boolean' && typeof val !== 'boolean') {
       throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a boolean`);
     }
-    if (prop.type === 'integer' && (!Number.isInteger(val) || val <= 0)) {
-      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a positive integer`);
+    if (prop.type === 'integer') {
+      if (!Number.isInteger(val)) {
+        throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be an integer`);
+      }
+      if (prop.minimum !== undefined && val < prop.minimum) {
+        throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be >= ${prop.minimum}`);
+      }
     }
     if (prop.enum && !prop.enum.includes(val)) {
       throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be one of [${prop.enum.join(', ')}]`);
@@ -142,12 +153,12 @@ function validateToolParams(name, args) {
   return actual;
 }
 
-async function executeTool(name, args) {
-  if (name === 'lookdev_init') return runInit(args);
-  if (name === 'lookdev_validate') return runValidate(args);
-  if (name === 'lookdev_fetch') return runFetch(args);
-  if (name === 'lookdev_render') {
-    return runRender({
+const TOOL_HANDLERS = {
+  lookdev_init: (args) => runInit(args),
+  lookdev_validate: (args) => runValidate(args),
+  lookdev_fetch: (args) => runFetch(args),
+  lookdev_render: (args) =>
+    runRender({
       recipePath: args.recipePath,
       outPath: args.outPath,
       root: args.root,
@@ -159,10 +170,12 @@ async function executeTool(name, args) {
       mode: args.mode || 'pbr',
       resolution: args.resolution,
       denoise: args.denoise !== false,
-    });
-  }
-  if (name === 'lookdev_build') return runBuild(args);
-  throw new JsonRpcProtocolError(-32602, `Invalid params: unknown tool "${name}"`);
+    }),
+  lookdev_build: (args) => runBuild(args),
+};
+
+function executeTool(name, args) {
+  return TOOL_HANDLERS[name](args);
 }
 
 /**

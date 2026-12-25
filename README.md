@@ -33,9 +33,6 @@ npm install --legacy-peer-deps
 # 2. Run unit tests (no GPU or network required)
 npm test
 
-# (Optional) Run real-GPU end-to-end WebGPU smoke tests (requires WebGPU Chrome/Edge & cached OIDN)
-npm run test:gpu
-
 # 3. Auto-generate a recipe for a .glb model (reports matched & unmatched materials)
 node bin/cli.mjs init dist/stage.glb --source procedural --out recipes/stage.draft.json
 
@@ -56,11 +53,14 @@ node bin/cli.mjs render recipes/nobita.lookdev.json \
 # 8. Launch the interactive WebGPU studio
 node bin/cli.mjs serve recipes/nobita.lookdev.json --port 8788
 
-# 9. Build a self-contained 1K static HTML website (fetch 1K cache first, then build offline)
+# 9. Build a self-contained 1K static HTML website (`build` defaults to `--res 1k` for compact bundles; pass `--res 2k` to reuse a 2K cache)
 node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k
 node bin/cli.mjs build recipes/nobita.lookdev.json \
   --out deploy/nobita-lookdev --res 1k --offline \
   --fallback "Afternoon=docs/screenshots/afternoon.jpg,Golden=docs/screenshots/golden.jpg"
+
+# 10. (Optional) Run strict 3/3 real-GPU WebGPU smoke tests (requires WebGPU Chrome/Edge + 1K & OIDN caches from step 9)
+npm run test:gpu
 ```
 
 > **Using models outside `sculta-lookdev/`**: By default, workspace paths resolve relative to the `sculta-lookdev` package root. Pass `--root <dir>` when your `.glb` model lives in another project folder (e.g. `node sculta-lookdev/bin/cli.mjs render my.lookdev.json --root . --out photo.png`).

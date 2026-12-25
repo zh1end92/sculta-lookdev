@@ -23,6 +23,7 @@
     "dist/",
     "examples/",
     "docs/",
+    "test/",
     "LICENSE",
     "README.md"
   ],

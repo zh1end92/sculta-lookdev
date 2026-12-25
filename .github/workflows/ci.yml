@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+      - name: Run unit tests (no GPU required)
+        run: npm test
+      - name: Smoke-test fresh-clone Quickstart CLI (init & validate)
+        run: |
+          node bin/cli.mjs init dist/stage.glb --source procedural --out recipes/stage.ci-draft.json
+          node bin/cli.mjs validate recipes/nobita.lookdev.json
+          node bin/cli.mjs validate recipes/stage.ci-draft.json

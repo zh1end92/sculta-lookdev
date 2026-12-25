@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 /**
  * Real-GPU end-to-end WebGPU smoke suite (requires local Chrome/Edge with WebGPU).
- * Exercises:
- *   1) Procedural + extra `lights` (`point` + `rect`) + `--res 1k` + OIDN denoiser
+ * Strict release gate by default: ALL 3 checks must execute and pass (exit 1 if required caches are missing).
+ * Pass `--allow-partial` only for local dev when 1K Poly Haven cache has not been fetched yet.
+ *
+ * Checks:
+ *   1) Procedural + extra `lights` (`point` + `rect`) + unnamed `@mat:*` + unassigned `@mesh:0:prim:2` ("House Node.001") + `--res 1k` + OIDN ("balanced" alias)
  *   2) Intentional OIDN failure fallback (missing weights -> denoise-error warning -> valid raw PNG)
- *   3) Poly Haven 1K `--res 1k` render (when local cache-1k + OIDN cache are present)
+ *   3) Real Poly Haven 1K render (`recipes/nobita.lookdev.json --res 1k`) with OIDN enabled & 0 warnings
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -19,15 +22,17 @@ import { getAssetCacheDir, getOidnCacheDir } from '../lib/cache-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
+const ALLOW_PARTIAL = process.argv.includes('--allow-partial');
 
-function buildTinyBoxGlb() {
-  // Unit cube resting at y=0..2 with two unnamed glTF materials (material_0 & material_1)
-  // to verify the unified unnamed-material identity contract on real WebGPU too.
+function buildSmokeSceneGlb() {
+  // Three faces on a node named "House Node.001" (spaces + dot -> sanitized by Three.js):
+  //   prim 0 -> unnamed material 0 (`@mat:0`)
+  //   prim 1 -> unnamed material 1 (`@mat:1`)
+  //   prim 2 -> NO material assigned (`@mesh:0:prim:2`)
   const pos = new Float32Array([
-    // Front face (z=1) -> material_0
     -1, 0, 1, 1, 0, 1, 1, 2, 1, -1, 0, 1, 1, 2, 1, -1, 2, 1,
-    // Top face (y=2) -> material_1
     -1, 2, 1, 1, 2, 1, 1, 2, -1, -1, 2, 1, 1, 2, -1, -1, 2, -1,
+    1, 0, 1, 1, 0, -1, 1, 2, -1, 1, 0, 1, 1, 2, -1, 1, 2, 1,
   ]);
   const binRaw = Buffer.from(pos.buffer);
   const binPad = (4 - (binRaw.length % 4)) % 4;
@@ -36,13 +41,14 @@ function buildTinyBoxGlb() {
     asset: { version: '2.0', generator: 'gpu-smoke' },
     scene: 0,
     scenes: [{ nodes: [0] }],
-    nodes: [{ mesh: 0 }],
+    nodes: [{ name: 'House Node.001', mesh: 0 }],
     meshes: [
       {
         name: 'SmokeCube',
         primitives: [
           { attributes: { POSITION: 0 }, material: 0 },
           { attributes: { POSITION: 1 }, material: 1 },
+          { attributes: { POSITION: 2 } },
         ],
       },
     ],
@@ -53,8 +59,9 @@ function buildTinyBoxGlb() {
     buffers: [{ byteLength: binRaw.length }],
     bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: binRaw.length }],
     accessors: [
-      { bufferView: 0, byteOffset: 0, componentType: 5126, count: 6, type: 'VEC3' },
-      { bufferView: 0, byteOffset: 72, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 0, byteOffset: 0, componentType: 5126, count: 6, type: 'VEC3', min: [-1, 0, 1], max: [1, 2, 1] },
+      { bufferView: 0, byteOffset: 72, componentType: 5126, count: 6, type: 'VEC3', min: [-1, 2, -1], max: [1, 2, 1] },
+      { bufferView: 0, byteOffset: 144, componentType: 5126, count: 6, type: 'VEC3', min: [1, 0, -1], max: [1, 2, 1] },
     ],
   };
   const jsonRaw = Buffer.from(JSON.stringify(gltf), 'utf8');
@@ -85,13 +92,20 @@ async function assertValidPng(filePath) {
 async function main() {
   const oidnPath = path.join(getOidnCacheDir(PKG_ROOT), 'oidn', WEIGHT_SOURCES.balanced.file);
   if (!fs.existsSync(oidnPath)) {
-    throw new Error(`Missing OIDN cache at ${oidnPath}. Run "node bin/cli.mjs fetch recipes/nobita.lookdev.json" first.`);
+    throw new Error(`Missing OIDN cache at ${oidnPath}. Run "node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k" first.`);
+  }
+  const cache1kIndex = path.join(getAssetCacheDir(PKG_ROOT, '1k'), 'resolved-assets.json');
+  const has1kCache = fs.existsSync(cache1kIndex);
+  if (!has1kCache && !ALLOW_PARTIAL) {
+    throw new Error(
+      `Missing 1K Poly Haven cache at ${cache1kIndex}. Run "node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k" first (or pass --allow-partial to run 2/3 checks).`,
+    );
   }
 
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-gpu-smoke-'));
   try {
     const glbPath = path.join(tmpRoot, 'smoke.glb');
-    await fsp.writeFile(glbPath, buildTinyBoxGlb());
+    await fsp.writeFile(glbPath, buildSmokeSceneGlb());
 
     const baseRecipe = {
       name: 'GPU Smoke Scene',
@@ -102,7 +116,7 @@ async function main() {
         maxBounces: 2,
         targetSamples: 4,
         denoise: true,
-        oidnWeights: WEIGHT_SOURCES.balanced.file,
+        oidnWeights: 'balanced',
         proceduralSize: 128,
         exposure: 1.0,
         groundBackdrop: { enabled: true, size: 20, y: -0.01, color: [0.5, 0.5, 0.5], roughness: 0.9 },
@@ -123,13 +137,14 @@ async function main() {
         { type: 'rect', position: [-2, 2.5, 2], target: [0, 1, 0], color: [0.8, 0.9, 1.0], intensity: 6, width: 1.2, height: 1.2, visibleToCameraRays: false },
       ],
       materials: {
-        material_0: { procedural: { type: 'stucco', baseColor: [0.8, 0.75, 0.7] }, tileSizeMeters: 1.0 },
-        material_1: { procedural: { type: 'terracotta_tile', baseColor: [0.7, 0.3, 0.2] }, tileSizeMeters: 1.0 },
+        '@mat:0': { procedural: { type: 'stucco', baseColor: [0.8, 0.75, 0.7] }, tileSizeMeters: 1.0 },
+        '@mat:1': { procedural: { type: 'terracotta_tile', baseColor: [0.7, 0.3, 0.2] }, tileSizeMeters: 1.0 },
+        '@mesh:0:prim:2': { procedural: { type: 'concrete', baseColor: [0.6, 0.6, 0.6] }, tileSizeMeters: 1.0 },
       },
     };
 
-    // Case 1: --res 1k + unnamed materials (material_0 / material_1) + lights + OIDN enabled
-    console.log('[gpu-smoke] 1/3 Rendering procedural + lights + unnamed materials + --res 1k + OIDN...');
+    // Case 1: --res 1k + unnamed @mat:* + unassigned @mesh:0:prim:2 + lights + oidnWeights="balanced" alias
+    console.log('[gpu-smoke] 1/3 Rendering procedural + lights + unnamed/unassigned materials + --res 1k + OIDN...');
     const r1Path = path.join(tmpRoot, 'recipe-lights.json');
     const out1 = path.join(tmpRoot, 'out1.png');
     await fsp.writeFile(r1Path, JSON.stringify(baseRecipe, null, 2));
@@ -144,10 +159,10 @@ async function main() {
       denoise: true,
     });
     const bytes1 = await assertValidPng(out1);
-    assert.deepEqual(res1.warnings, [], `Expected 0 warnings (unnamed materials & 1k OIDN must succeed), got: ${JSON.stringify(res1.warnings)}`);
+    assert.deepEqual(res1.warnings, [], `Expected 0 warnings, got: ${JSON.stringify(res1.warnings)}`);
     console.log(`  PASS (${res1.durationSec}s, ${bytes1} B, warnings=0)`);
 
-    // Case 2: Intentional OIDN missing weights -> must log denoise fallback warning AND still produce valid raw PNG
+    // Case 2: Intentional OIDN missing weights -> must log denoise fallback warning AND produce valid raw PNG
     console.log('[gpu-smoke] 2/3 Verifying OIDN failure auto-fallback to raw render...');
     const badOidnRecipe = structuredClone(baseRecipe);
     badOidnRecipe.render.oidnWeights = 'intentionally_missing_weights.tza';
@@ -170,9 +185,8 @@ async function main() {
     );
     console.log(`  PASS (${res2.durationSec}s, ${bytes2} B, fallback warning captured)`);
 
-    // Case 3: Real Poly Haven 1K render with OIDN enabled (if cache-1k exists locally)
-    const cache1kIndex = path.join(getAssetCacheDir(PKG_ROOT, '1k'), 'resolved-assets.json');
-    if (fs.existsSync(cache1kIndex)) {
+    // Case 3: Real Poly Haven 1K render with OIDN enabled
+    if (has1kCache) {
       console.log('[gpu-smoke] 3/3 Rendering nobita.lookdev.json with --res 1k + OIDN...');
       const out3 = path.join(tmpRoot, 'out3.png');
       const res3 = await runRender({
@@ -188,11 +202,10 @@ async function main() {
       const bytes3 = await assertValidPng(out3);
       assert.deepEqual(res3.warnings, [], `Expected 0 warnings on 1k Poly Haven render, got: ${JSON.stringify(res3.warnings)}`);
       console.log(`  PASS (${res3.durationSec}s, ${bytes3} B, warnings=0)`);
+      console.log('[gpu-smoke] ALL 3/3 GPU SMOKE CHECKS PASSED');
     } else {
-      console.log('[gpu-smoke] 3/3 Skipped Poly Haven 1K check (run `node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k` to enable)');
+      console.log('[gpu-smoke] PARTIAL (2/3 passed; 1K Poly Haven check skipped due to --allow-partial)');
     }
-
-    console.log('[gpu-smoke] ALL GPU SMOKE CHECKS PASSED');
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
