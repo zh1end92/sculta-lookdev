@@ -1,87 +1,139 @@
 # sculta-lookdev
 
-AI-native photorealistic PBR LookDev & WebGPU Monte Carlo path-tracing bridge for [Sculta](https://github.com/wrong-nebula/sculta) and uncompressed binary glTF 2.0 (`.glb`) models.
+**English** | [简体中文](README.zh-CN.md)
 
-## Why this exists
+Photorealistic PBR material preview, metric world-space box UV projection, and WebGPU Monte Carlo path tracing with Intel OIDN denoising — built specifically for **[Sculta](https://github.com/wrong-nebula/sculta)** (`0.5.0` and `0.4.x` `.glb` models).
 
-Sculta generates strict, watertight polyhedral `.glb` meshes in milliseconds, but intentionally exports **0 UV textures, 0 lights, and 0 cameras**. Rather than reinventing geometry, textures, or a raytracer, `sculta-lookdev` connects four open ecosystems with a declarative JSON recipe and a zero-dependency stdio MCP server:
+## Why `sculta-lookdev` exists (and how it complements Sculta `0.5.0`)
 
-1. **Geometry**: [`sculta-3d`](https://github.com/wrong-nebula/sculta) (or any uncompressed binary glTF 2.0 `.glb` — Draco/meshopt compression and sparse accessors are not supported by the zero-dependency inspector)
-2. **Photogrammetry Materials & 360° Skies**: [Poly Haven Public API](https://polyhaven.com/) (CC0 scanned Diffuse / Normal / Roughness maps + HDRI skies, verified & cached locally) — plus a built-in zero-image **Procedural PBR Material Warehouse & Analytic Sky** fallback (`lib/procedural-materials.mjs`, `lib/procedural-sky.mjs`)
-3. **Multi-Bounce Physical Path Tracing & Neural Denoising**: [`three-gpu-pathtracer`](https://github.com/gkjohnson/three-gpu-pathtracer) (`WebGPUPathTracer` + `PhysicalCamera` + `OIDNDenoiser`) + [`oidn-webgpu`](https://github.com/pissang/oidn-webgpu) (Intel Open Image Denoise guided by HDR Albedo + Normal buffers, ~1.8 MB pinned SHA-256 weights)
-4. **AI Agent Interface**: Structured `--json` CLI output + zero-dependency stdio JSON-RPC 2.0 MCP server (`sculta-lookdev-mcp`)
+[Sculta](https://github.com/wrong-nebula/sculta) `0.5.0` generates strict, watertight parametric solid `.glb` meshes in milliseconds and includes a fast CPU software rasterizer for geometry checks — along with `box_uv()`, `vcolor()`, embedded `baseColorTexture` / `emissiveTexture`, glTF `camera()`, `KHR_lights_punctual` `light()`/`sun()`, and `inst()` instancing.
 
-### Key capabilities
-- **`init` & `validate` for uncompressed `.glb` models**: Parses binary glTF 2.0 files (`TRIANGLES`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`, world-space bounding box, surface areas, UV presence), auto-frames cameras, auto-maps semantic material tokens (`concrete_floor`, `brick_wall`, `window_frame`, `frosted_glass`, `lamp_post`, `roof_tile`, `wood`, `steel`, `brass`, `ceramic`, `cloth`, etc.), validates cameras & lights, and explicitly warns on unmatched or misspelled materials.
-- **Smart `uvMode` (`auto` | `box` | `keep`)**: Preserves existing `TEXCOORD_0` UVs on already-unwrapped models (`auto` / `keep`), or projects exact 1:1 meter-scale world-space box UVs (`auto` / `box`) on untextured CAD/Sculta meshes.
-- **Hardened asset cache & strict `--offline` mode**: Magic-byte + SHA-256 verification for Poly Haven textures/HDRIs, pinned SHA-256 verification for OIDN denoiser weights (`balanced` and `small`), and aligned resolution-scoped `--res 1k|2k` caching across `fetch`, `validate --offline`, and `build --offline`.
-- **Interactive WebGPU Studio, Headless CLI Renderer & Static HTML Builder**: Render lossless PNGs via local Chrome/Edge with clean Windows process-tree teardown and automatic non-denoised fallback, or build a self-contained static HTML bundle (1K/2K textures or zero-image procedural) with a non-WebGPU photo gallery fallback.
+`sculta-lookdev` does **not** compete with Sculta's modeling kernel or try to become Blender. It focuses cleanly on the **post-modeling photorealistic preview step**:
+
+1. **Sculta `0.5.0` GLB Contract Support**: Reads and preserves Sculta's named materials, `box_uv()` / `unwrap()` UVs, embedded textures, `COLOR_0` vertex colors, `KHR_materials_transmission` / `ior` / `alphaMode`, `camera()` nodes, `KHR_lights_punctual` `sun()`/`light()` nodes (without stacking duplicate suns), shared-mesh `inst()` nodes, and `EXT_mesh_gpu_instancing`. Bare Sculta parts without `mat(...)` still preview natively and unconditionally emit `WARN_UNASSIGNED_PART`.
+2. **1-Command AI Preview Loop**: Render any Sculta `.glb` directly with `--quality fast` (`800×600 @ 8 spp + OIDN`, auto-fetching missing cache assets), optionally overriding materials via `--mat name=preset` and `--env <preset>`, with unified `--json` output across all 7 commands (including `serve --json`), fixed `ERR_*`/`WARN_*` codes, and a bundled [`SKILL.md`](SKILL.md).
+3. **Zero-Download Procedural PBR + CC0 Poly Haven Scans**: Switch cleanly between built-in deterministic procedural PBR textures & analytic HDRI skies (0 external image downloads) and verified CC0 [Poly Haven](https://polyhaven.com/) photogrammetry textures & 360° HDRIs.
+4. **Single Unified Cache & Clean Architecture**: One cache root (`cache/oidn/` + `cache/polyhaven/<kind>/<id>/<res>/`), one global resolution default (`1k`, overridable via `--res 2k` or `recipe.resolution`), one pinned SHA-256 Intel OIDN weight (`rt_hdr_alb_nrm.tza`), and strict 3-layer modularity (`lib/core/`, `lib/engine/`, `lib/runtime/`).
+
+## Breaking changes since 0.1.0
+
+`v1.0.0` is an architectural convergence focused on Sculta preview reliability and AI ergonomics. Compared to `0.1.0`, three prototype features were intentionally removed from core:
+
+1. **Removed hand-rolled stdio MCP server (`bin/mcp.mjs`)**: Replaced by unified CLI `--json` contracts + [`SKILL.md`](SKILL.md); planned to return in `v1.1+` as a thin optional adapter built on `@modelcontextprotocol/sdk`.
+2. **Removed static HTML site bundler (`lib/builder.mjs`)**: Previously duplicated `studio/index.html`; planned for `v1.1+` as a one-way extension reusing the single `studio/index.html` template.
+3. **Removed heuristic material-name guessing (`lib/material-presets.mjs`)**: Replaced by explicit curated presets (`presets` / `--mat name=preset`) so models never receive silent mis-matched materials.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the full list of changes.
 
 ## Requirements
 
 - Node.js `>= 20`
-- For GPU rendering (`serve` / `render`): Chrome or Edge with WebGPU enabled
+- For GPU rendering (`render` / `serve` / `test:gpu`): Chrome or Edge with WebGPU enabled (override executable path via `SCULTA_BROWSER`)
 
 ## Quickstart (Fresh Clone)
 
-Run inside the cloned `sculta-lookdev` directory (includes two sample models: `dist/nobita.glb` and `dist/stage.glb`):
+Run inside the cloned `sculta-lookdev` directory (includes 3 sample Sculta models: `dist/showcase050.glb` compiled from `examples/showcase050.sculta`, `dist/nobita.glb`, and `dist/stage.glb`):
 
 ```bash
 # 1. Install dependencies
 npm install --legacy-peer-deps
 
-# 2. Run unit tests (no GPU or network required)
+# 2. Run deterministic unit & contract tests (no GPU or network required, 0 skipped cases)
 npm test
 
-# 3. Auto-generate a recipe for a .glb model (reports matched & unmatched materials)
-node bin/cli.mjs init dist/stage.glb --source procedural --out recipes/stage.draft.json
+# 3. Inspect a Sculta 0.5.0 model (~10ms, zero GPU): materials, UVs, vcolors, cameras, lights
+node bin/cli.mjs inspect dist/showcase050.glb --json
 
-# 4. Validate recipe schema and model material coverage
-node bin/cli.mjs validate recipes/nobita.lookdev.json
+# 4. List explicit curated material presets, environments, and quality tiers
+node bin/cli.mjs presets
 
-# 5. Fetch & verify CC0 Poly Haven 2K textures, HDRI skies, and SHA-256 OIDN weights
+# 5. One-shot fast WebGPU preview directly from a Sculta .glb (auto-fetches OIDN once, uses Sculta's camera & sun)
+node bin/cli.mjs render dist/showcase050.glb --quality fast --out dist/showcase_preview.png --json
+
+# 6. Override specific materials with explicit presets (including volumetric glass) and switch environment
+node bin/cli.mjs render dist/showcase050.glb \
+  --mat pedestal=stone,gear_body=brushed_steel,accent_ring=brass,glass_dome=glass \
+  --env golden --quality fast --out dist/showcase_golden.png
+
+# 7. Create & validate a minimal starter recipe
+node bin/cli.mjs init dist/stage.glb --mat gear=brushed_steel --out recipes/stage.draft.json
+node bin/cli.mjs validate recipes/stage.draft.json
+
+# 8. Pre-fetch & verify CC0 Poly Haven 1K textures, HDRI skies, and pinned SHA-256 OIDN weights
 node bin/cli.mjs fetch recipes/nobita.lookdev.json
-
-# 6. Verify cached assets and OIDN SHA-256 completely offline
 node bin/cli.mjs validate recipes/nobita.lookdev.json --offline
 
-# 7. Render a WebGPU path-traced + OIDN denoised PNG from CLI (add --json for agents)
-node bin/cli.mjs render recipes/nobita.lookdev.json \
-  --camera hero --env afternoon --samples 24 --width 1280 --height 900 \
-  --out dist/nobita_photo.png
+# 9. Render Nobita's House completely offline (use --res 2k --quality high --timeout 420 for full-HD close-ups)
+node bin/cli.mjs render recipes/nobita.lookdev.json --camera hero --env afternoon --offline --out dist/nobita_photo.png
 
-# 8. Launch the interactive WebGPU studio
-node bin/cli.mjs serve recipes/nobita.lookdev.json --port 8788
+# 10. Launch interactive WebGPU studio viewport (accepts either .glb or .json recipe; supports --json and --no-denoise)
+node bin/cli.mjs serve dist/showcase050.glb --port 8788
 
-# 9. Build a self-contained 1K static HTML website (`build` defaults to `--res 1k` for compact bundles; pass `--res 2k` to reuse a 2K cache)
-node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k
-node bin/cli.mjs build recipes/nobita.lookdev.json \
-  --out deploy/nobita-lookdev --res 1k --offline \
-  --fallback "Afternoon=docs/screenshots/afternoon.jpg,Golden=docs/screenshots/golden.jpg"
-
-# 10. (Optional) Run strict 3/3 real-GPU WebGPU smoke tests (requires WebGPU Chrome/Edge + 1K & OIDN caches from step 9)
+# 11. Run strict 5/5 real-GPU WebGPU end-to-end smoke tests (requires WebGPU Chrome/Edge + step 8 cache)
 npm run test:gpu
 ```
 
-> **Using models outside `sculta-lookdev/`**: By default, workspace paths resolve relative to the `sculta-lookdev` package root. Pass `--root <dir>` when your `.glb` model lives in another project folder (e.g. `node sculta-lookdev/bin/cli.mjs render my.lookdev.json --root . --out photo.png`).
+### Recompiling the bundled Sculta `0.5.0` showcase
 
-## MCP Server (for AI Agents)
+`dist/showcase050.glb` was compiled from [`examples/showcase050.sculta`](examples/showcase050.sculta). To reproduce it byte-for-byte, you **must pass `--scene`** (without `--scene`, Sculta exports only bare geometry without named materials, camera, or lights):
 
-Register `bin/mcp.mjs` as a stdio MCP server exposing 5 structured tools (`lookdev_init`, `lookdev_validate`, `lookdev_fetch`, `lookdev_render`, `lookdev_build`) with JSON-RPC 2.0 batch/error handling and protocol version negotiation (`2025-06-18`, `2025-03-26`, `2024-11-05`):
-
-```json
-{
-  "mcpServers": {
-    "sculta-lookdev": {
-      "command": "node",
-      "args": ["/path/to/sculta-lookdev/bin/mcp.mjs"]
-    }
-  }
-}
+```bash
+npx -y sculta-3d@0.5.0 eval --strict --scene --out dist/showcase050.glb examples/showcase050.sculta
 ```
+
+> **Using models in another project directory**: When rendering a `.glb` directly, the workspace root automatically resolves to your current working directory (or the model's folder). For recipes whose `model` path is relative to another directory, pass `--root <dir>`.
+
+## Architecture
+
+```text
+bin/cli.mjs                  # Thin CLI parser + unified --json envelope & exit codes
+lib/
+├── core/                    # Domain logic, schema validation & verified cache fetchers (zero HTTP server / browser / child_process)
+│   ├── errors.mjs           # LookdevError + fixed ERR_* / WARN_* catalog
+│   ├── sculta-glb.mjs       # Strict Sculta 0.5.0 GLB contract reader (materials, UV, vcolor, cameras, lights, instancing)
+│   ├── presets.mjs          # Explicit curated material/environment/quality presets (no regex guessing)
+│   ├── recipe.mjs           # Minimal recipe expansion, --mat parsing, full schema validation
+│   ├── cache.mjs            # Single cache root, single default resolution (1k), single OIDN policy
+│   ├── polyhaven.mjs        # Poly Haven CC0 fetcher + magic-byte & SHA-256 verification
+│   ├── oidn.mjs             # Pinned SHA-256 Intel OIDN balanced weight fetcher/verifier
+│   └── hash.mjs             # SHA-256 helper
+├── engine/                  # Browser-safe WebGPU rendering engine (zero node:* imports)
+│   ├── studio-engine.mjs    # ScultaLookdevStudio (WebGPUPathTracer + OIDN + Sculta 0.5.0 materials/cameras/lights)
+│   ├── box-uv.mjs           # Metric world-space box UV projector (auto | box | keep)
+│   ├── procedural-materials.mjs
+│   ├── procedural-sky.mjs
+│   └── progress-ui.mjs
+└── runtime/                 # Local execution layer (HTTP, browser process, workflows)
+    ├── workspace-paths.mjs  # Root confinement & cross-drive safe POSIX URL mapping
+    ├── server.mjs           # Local static studio server + in-memory /__session IPC endpoint
+    ├── browser.mjs          # Chrome/Edge discovery, temp profile, timeout & awaited Windows process-tree teardown
+    └── workflows.mjs        # High-level orchestration for all 7 CLI commands
+studio/index.html            # Single interactive & headless WebGPU studio UI
+SKILL.md                     # Concise AI Agent calling guide
+```
+
+## Known limitations
+
+- **Native glTF glass transmission vs volumetric glass**: Sculta `0.5.0` exports `KHR_materials_transmission` and `KHR_materials_ior` without `KHR_materials_volume` (`thickness`), so unmodified Sculta transmissive parts render as glTF-spec thin-wall glass (and values below `1.0`, such as `transmission=0.88`, blend `1 - transmission` diffuse color as a faint tint/haze). For crystal-clear solid optical refraction, override the part with `--mat <name>=glass` (uses `transmission=0.98`, `thickness=0.12`, `ior=1.52`, `roughness=0.02`).
+- **GPU verification runs locally, not in hosted CI**: `.github/workflows/ci.yml` executes the 11 deterministic unit & CLI contract tests (`npm test`) plus CLI quickstart smoke checks across Ubuntu/Windows × Node 20/22/24 without a GPU. Real WebGPU rendering regression (`npm run test:gpu`, 5/5 checks including `showcase050.glb`, volumetric `glass`, embedded PNG `baseColorTexture` + `EXT_mesh_gpu_instancing` pixel check, OIDN fallback, and offline Poly Haven 1K) must be run on a WebGPU-capable desktop machine before release.
+- **Render timeout on high resolutions / integrated GPUs**: Default render timeout is `180s`; for `--quality high` (`1920×1080 @ 64 spp`) or batch renders on integrated GPUs, pass `--timeout 420` (or higher).
+- **Cache directory location**: Downloaded OIDN weights and Poly Haven maps are stored under `<package>/cache/` (for example `node_modules/sculta-lookdev/cache/` when installed into a project). Read-only global installations are not yet supported in v1.0.0; an explicit `SCULTA_CACHE_DIR` override is planned for v1.0.1.
+- **Recipe environment declaration**: Use either shorthand `"environment": "<preset>"` **or** multi-environment `"environments": { ... }` (mutually exclusive — specifying both fails validation with `ERR_INVALID_RECIPE`).
+- **Not exercised in `test:gpu`**: `--res 4k` Poly Haven downloads and legacy Sculta `0.4.x` exports are covered by unit/contract tests rather than `test:gpu`.
+
+## Boundaries (v1.0) & Roadmap (v1.1+)
+
+**Intentional v1.0 boundaries** (fail fast with structured `ERR_*` codes instead of fragile special cases):
+- Accepts standard uncompressed binary glTF 2.0 (`TRIANGLES`, mode 4) exported by Sculta; rejects Draco/meshopt compression, sparse accessors, and unnamed assigned glTF materials (`ERR_UNNAMED_MATERIAL`).
+- No heuristic material name guessing; use explicit preset IDs from `presets`.
+
+**Planned for v1.1+** (kept cleanly outside v1.0 core):
+- **v1.1 Static Site Exporter**: Independent one-way extension reusing the single `studio/index.html` template (zero copied HTML) for self-contained web deployment.
+- **v1.1 Official-SDK MCP Adapter**: Thin optional MCP wrapper built on `@modelcontextprotocol/sdk` calling `lib/runtime/workflows.mjs` (no hand-rolled JSON-RPC parser).
+- **v1.2 Multi-View / Turntable Batch Rendering & Triplanar UV**: Single-command 4-view contact sheets and curved-surface triplanar mapping.
 
 ## License & Attribution
 
 - Code: MIT
-- Textures & HDRI environments fetched at runtime: CC0 via [Poly Haven](https://polyhaven.com/) ("Powered by Poly Haven")
-- Denoiser weights: Intel Open Image Denoise via [`pmndrs/denoiser-weights`](https://github.com/pmndrs/denoiser-weights)
+- Optional runtime textures & HDRIs: CC0 via [Poly Haven](https://polyhaven.com/) ("Powered by Poly Haven")
+- Neural denoiser weights: Intel Open Image Denoise via [`pmndrs/denoiser-weights`](https://github.com/pmndrs/denoiser-weights)

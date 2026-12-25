@@ -1,21 +1,54 @@
 #!/usr/bin/env node
-import path from 'node:path';
-import { runInit, runValidate, runFetch, runServe, runRender, runBuild } from '../lib/commands.mjs';
+import { ERROR_CODES, LookdevError, formatSuccessJson, formatErrorJson } from '../lib/core/errors.mjs';
+import {
+  runInspect,
+  runPresets,
+  runInit,
+  runValidate,
+  runFetch,
+  runServe,
+  runRender,
+} from '../lib/runtime/workflows.mjs';
 
-function parseFlags(argv) {
+const BOOL_FLAGS = new Set(['json', 'offline', 'no-denoise', 'help', 'h']);
+const MULTI_FLAGS = new Set(['mat']);
+const COMMAND_FLAGS = Object.freeze({
+  presets: new Set(['json', 'help', 'h']),
+  inspect: new Set(['json', 'help', 'h']),
+  init: new Set(['out', 'root', 'env', 'res', 'mat', 'source', 'name', 'json', 'help', 'h']),
+  validate: new Set(['root', 'res', 'offline', 'json', 'help', 'h']),
+  fetch: new Set(['root', 'res', 'offline', 'json', 'help', 'h']),
+  serve: new Set(['port', 'root', 'env', 'camera', 'mat', 'source', 'res', 'no-denoise', 'offline', 'json', 'help', 'h']),
+  render: new Set([
+    'out', 'root', 'env', 'camera', 'mat', 'source', 'res', 'quality',
+    'width', 'height', 'samples', 'mode', 'no-denoise', 'offline', 'timeout', 'json', 'help', 'h',
+  ]),
+});
+
+function parseArgs(argv) {
   const pos = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
+      if (BOOL_FLAGS.has(k)) {
+        flags[k] = true;
+        continue;
+      }
       const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
-        flags[k] = next;
+      if (next !== undefined && !next.startsWith('--')) {
+        if (MULTI_FLAGS.has(k)) {
+          flags[k] = flags[k] ? [...flags[k], next] : [next];
+        } else {
+          flags[k] = next;
+        }
         i++;
       } else {
         flags[k] = true;
       }
+    } else if (a === '-h') {
+      flags.help = true;
     } else {
       pos.push(a);
     }
@@ -23,70 +56,180 @@ function parseFlags(argv) {
   return { pos, flags };
 }
 
+function validateCommandFlags(cmd, flags) {
+  const allowed = COMMAND_FLAGS[cmd];
+  if (!allowed) return;
+  const unknown = Object.keys(flags).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    const allowedList = [...allowed].filter((f) => f !== 'h').map((f) => `--${f}`).join(', ');
+    throw new LookdevError(
+      ERROR_CODES.INVALID_ARGS,
+      `Unknown flag(s) for "${cmd}": ${unknown.map((f) => `--${f}`).join(', ')}.`,
+      { hint: `Valid flags for "${cmd}": ${allowedList}.` },
+    );
+  }
+}
+
+function parsePositiveInt(val, flagName) {
+  if (val === undefined) return undefined;
+  if (typeof val === 'boolean' || String(val).trim() === '') {
+    throw new LookdevError(ERROR_CODES.INVALID_ARGS, `Flag --${flagName} requires a positive integer value.`);
+  }
+  const n = Number(val);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new LookdevError(ERROR_CODES.INVALID_ARGS, `Flag --${flagName} must be a positive integer (got "${val}").`);
+  }
+  return n;
+}
+
 function printHelp() {
-  console.log(`sculta-lookdev — AI-native PBR LookDev & WebGPU Path Tracing for Sculta GLB models
+  console.log(`sculta-lookdev v1.0 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
 
 Usage:
-  sculta-lookdev init     <model.glb>   [--out <recipe.json>] [--source polyhaven|procedural] [--res 1k|2k] [--root <dir>] [--json]
-  sculta-lookdev validate <recipe.json> [--root <dir>] [--res 1k|2k] [--offline] [--json]
-  sculta-lookdev fetch    <recipe.json> [--res 1k|2k] [--offline] [--json]
-  sculta-lookdev serve    <recipe.json> [--port 8788] [--res 1k|2k] [--root <dir>]
-  sculta-lookdev render   <recipe.json> --out <photo.png> [--camera hero] [--env afternoon] [--samples 24] [--width 1280] [--height 900] [--mode pbr|raw] [--no-denoise] [--res 1k|2k] [--root <dir>] [--json]
-  sculta-lookdev build    <recipe.json> --out <dir> [--res 1k|2k] [--fallback "Label=path,..."] [--root <dir>] [--offline] [--json]
+  sculta-lookdev inspect  <model.glb>                 [--json]
+  sculta-lookdev presets                              [--json]
+  sculta-lookdev render   <model.glb | recipe.json>   [--out <preview.png>] [--quality fast|standard|high]
+                                                      [--mat name=preset,...] [--source procedural|polyhaven]
+                                                      [--env <name>] [--camera <name>] [--res 1k|2k|4k]
+                                                      [--width N] [--height N] [--samples N] [--mode pbr|raw]
+                                                      [--no-denoise] [--offline] [--root <dir>] [--json]
+  sculta-lookdev serve    <model.glb | recipe.json>   [--port 8788] [--mat name=preset,...] [--source procedural|polyhaven]
+                                                      [--env <name>] [--camera <name>] [--res 1k|2k|4k] [--no-denoise] [--offline] [--root <dir>] [--json]
+  sculta-lookdev init     <model.glb>                 [--out <recipe.json>] [--env studio|daylight|golden|...]
+                                                      [--mat name=preset,...] [--source procedural|polyhaven]
+                                                      [--res 1k|2k|4k] [--root <dir>] [--json]
+  sculta-lookdev validate <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
+  sculta-lookdev fetch    <recipe.json>               [--res 1k|2k|4k] [--offline] [--root <dir>] [--json]
 `);
 }
 
+function requireTarget(cmd, target) {
+  if (!target) {
+    throw new LookdevError(
+      ERROR_CODES.INVALID_ARGS,
+      `Missing required input path for "${cmd}".`,
+      { hint: 'Run `sculta-lookdev --help` to see usage.' },
+    );
+  }
+  return target;
+}
+
+let currentCmd = 'cli';
+
 async function main() {
-  const { pos, flags } = parseFlags(process.argv.slice(2));
+  const { pos, flags } = parseArgs(process.argv.slice(2));
   const cmd = pos[0];
   const target = pos[1];
   const asJson = Boolean(flags.json);
+  currentCmd = cmd || 'help';
 
-  if (!cmd || !target || cmd === '--help' || cmd === '-h') {
+  if (flags.help || flags.h) {
+    printHelp();
+    process.exit(0);
+  }
+  if (!cmd) {
+    const unknownTop = Object.keys(flags).filter((k) => k !== 'json');
+    if (unknownTop.length > 0) {
+      throw new LookdevError(
+        ERROR_CODES.INVALID_ARGS,
+        `Unknown flag(s): ${unknownTop.map((f) => `--${f}`).join(', ')}.`,
+        { hint: 'Run `sculta-lookdev --help` to see valid commands and flags.' },
+      );
+    }
     printHelp();
     process.exit(0);
   }
 
+  validateCommandFlags(cmd, flags);
+
+  if (cmd === 'presets') {
+    const res = runPresets();
+    if (asJson) {
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
+    } else {
+      console.log('Material presets:');
+      for (const m of res.data.materials) console.log(`  - ${m.id.padEnd(15)} ${m.description}`);
+      console.log('\nEnvironment presets:');
+      for (const e of res.data.environments) console.log(`  - ${e.id.padEnd(15)} ${e.description}`);
+      console.log('\nQuality tiers:');
+      for (const [k, q] of Object.entries(res.data.qualities)) {
+        console.log(`  - ${k.padEnd(15)} ${q.width}x${q.height} @ ${q.samples} spp (denoise=${q.denoise})`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === 'inspect') {
+    const res = await runInspect({ modelPath: requireTarget(cmd, target) });
+    if (asJson) {
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
+    } else {
+      const d = res.data;
+      console.log(`[sculta-lookdev] ${d.file}`);
+      console.log(`  generator: ${d.sculta.generator} | ${d.totalTriangles} tris | size=[${d.bbox.size.join(', ')}] m | UV=${d.hasAnyUV} | vcolor=${d.hasAnyVertexColors} | embeddedTex=${d.hasAnyEmbeddedTexture}`);
+      console.log(`  materials (${d.materials.length}): ${d.materials.map((m) => `${m.name} (${m.areaPct}%)`).join(', ') || 'none'}`);
+      if (d.unassignedParts.length > 0) {
+        console.log(`  unassigned parts (${d.unassignedParts.length}): ${d.unassignedParts.map((p) => p.partName).join(', ')}`);
+      }
+      if (d.cameras.length > 0) console.log(`  cameras (${d.cameras.length}): ${d.cameras.map((c) => c.name).join(', ')}`);
+      if (d.lights.length > 0) console.log(`  lights (${d.lights.length}): ${d.lights.map((l) => `${l.name}:${l.type}`).join(', ')}`);
+      for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
+    }
+    return;
+  }
+
   if (cmd === 'init') {
     const res = await runInit({
-      modelPath: target,
+      modelPath: requireTarget(cmd, target),
       outPath: flags.out,
       root: flags.root,
-      source: flags.source || 'polyhaven',
-      resolution: flags.res || '2k',
+      environment: flags.env || 'studio',
+      resolution: flags.res || '1k',
+      matFlag: flags.mat,
+      materialSource: flags.source,
       name: flags.name,
     });
     if (asJson) {
-      console.log(JSON.stringify(res, null, 2));
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
     } else {
-      console.log(`[sculta-lookdev] Generated recipe -> ${res.recipePath}`);
-      console.log(`  model: ${res.model} (${res.totalTriangles} tris, size=[${res.bbox.size.join(', ')}], uvMode=${res.uvMode})`);
-      console.log(`  matched (${res.matched.length}): ${res.matched.map((m) => `${m.name}->${m.preset}`).join(', ') || 'none'}`);
-      if (res.unmatched.length > 0) {
-        console.warn(
-          `  WARNING: ${res.unmatched.length} unmatched material(s) not auto-mapped: ${res.unmatched.map((u) => `${u.name} (area=${u.area})`).join(', ')}`,
-        );
-      }
+      console.log(`[sculta-lookdev] Created starter recipe -> ${res.data.recipePath}`);
+      console.log(`  resolution=${res.data.resolution} uvMode=${res.data.uvMode} env=${res.data.environment} camera=${res.data.defaultCamera}`);
+      console.log(`  model materials (${res.data.materialsInModel.length}): ${res.data.materialsInModel.map((m) => `${m.name} (${m.areaPct}%)`).join(', ') || 'none'}`);
+      console.log(`  available presets: ${res.data.availablePresets.join(', ')}`);
+      for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
     }
     return;
   }
 
   if (cmd === 'validate') {
     const res = await runValidate({
-      recipePath: target,
+      recipePath: requireTarget(cmd, target),
       root: flags.root,
       resolution: flags.res,
       offline: Boolean(flags.offline),
     });
     if (asJson) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
-      console.log(`[sculta-lookdev] Validate ${res.recipePath}: ${res.ok ? 'PASS' : 'FAIL'}`);
-      if (res.modelSummary) {
-        console.log(`  model: ${res.modelSummary.triangles} tris, ${res.modelSummary.materials} materials, hasUV=${res.modelSummary.hasAnyUV}`);
+      if (res.ok) {
+        console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
+      } else {
+        const allErrs = [...res.data.errors, ...res.data.cacheErrors];
+        const first = allErrs[0] || { code: ERROR_CODES.INVALID_RECIPE, message: 'Validation failed.' };
+        console.log(JSON.stringify({
+          ok: false,
+          command: cmd,
+          error: { ...first, details: allErrs },
+          data: res.data,
+          warnings: res.warnings,
+        }, null, 2));
       }
-      for (const e of [...res.errors, ...res.cacheErrors]) console.error(`  ERROR: ${e}`);
-      for (const w of res.warnings) console.warn(`  WARN:  ${w}`);
+    } else {
+      console.log(`[sculta-lookdev] Validate ${res.data.recipePath}: ${res.ok ? 'PASS' : 'FAIL'} (res=${res.data.resolution})`);
+      if (res.data.modelSummary) {
+        const s = res.data.modelSummary;
+        console.log(`  model: ${s.triangles} tris, ${s.materials} materials, ${s.cameras} cameras, ${s.lights} lights, hasUV=${s.hasAnyUV}`);
+      }
+      for (const e of [...res.data.errors, ...res.data.cacheErrors]) console.error(`  ERROR [${e.code}]: ${e.message}`);
+      for (const w of res.warnings) console.warn(`  WARN  [${w.code}]: ${w.message}`);
     }
     if (!res.ok) process.exit(1);
     return;
@@ -94,92 +237,96 @@ async function main() {
 
   if (cmd === 'fetch') {
     const res = await runFetch({
-      recipePath: target,
+      recipePath: requireTarget(cmd, target),
+      root: flags.root,
       resolution: flags.res,
       offline: Boolean(flags.offline),
       onProgress: (m) => { if (!asJson) console.log(`  - ${m}`); },
     });
     if (asJson) {
-      console.log(JSON.stringify(res, null, 2));
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
     } else {
+      const oidnInfo = res.data.oidn ? `${res.data.oidn.file} (sha256=${res.data.oidn.sha256.slice(0, 12)}...)` : 'disabled';
       console.log(
-        `[sculta-lookdev] ${res.offline ? 'Verified offline cache' : 'Cached'} ${res.textures.length} textures, ${res.hdris.length} HDRIs & OIDN (${res.oidn.file}, sha256=${res.oidn.sha256.slice(0, 12)}...)`,
+        `[sculta-lookdev] ${res.data.offline ? 'Verified offline cache' : 'Cached'} (${res.data.resolution}): ${res.data.textures.length} textures, ${res.data.hdris.length} HDRIs, OIDN=${oidnInfo}`,
       );
+      for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
     }
     return;
   }
 
   if (cmd === 'serve') {
-    const { url } = await runServe({ recipePath: target, root: flags.root, port: flags.port || 8788, resolution: flags.res });
-    console.log(`[sculta-lookdev] Studio running at:\n  ${url}`);
+    const res = await runServe({
+      inputPath: requireTarget(cmd, target),
+      root: flags.root,
+      port: parsePositiveInt(flags.port, 'port') || 8788,
+      envKey: flags.env || '',
+      camKey: flags.camera || '',
+      matFlag: flags.mat,
+      materialSource: flags.source,
+      resolution: flags.res,
+      denoise: flags['no-denoise'] ? false : undefined,
+      offline: Boolean(flags.offline),
+      onProgress: (m) => { if (!asJson) console.log(`  - ${m}`); },
+    });
+    if (asJson) {
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
+    } else {
+      console.log(`[sculta-lookdev] Studio running at:\n  ${res.data.url}`);
+      for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
+    }
     return;
   }
 
   if (cmd === 'render') {
-    if (!asJson) {
-      console.log(
-        `[sculta-lookdev] Rendering ${flags.width || 1280}x${flags.height || 900} @ ${flags.samples || 24} spp (camera=${flags.camera || 'default'}, env=${flags.env || 'default'}, mode=${flags.mode || 'pbr'}, denoise=${!flags['no-denoise']})...`,
-      );
-    }
+    const targetPath = requireTarget(cmd, target);
     const res = await runRender({
-      recipePath: target,
+      inputPath: targetPath,
       root: flags.root,
       outPath: flags.out,
-      width: Number(flags.width || 1280),
-      height: Number(flags.height || 900),
-      samples: Number(flags.samples || 24),
       envKey: flags.env || '',
       camKey: flags.camera || '',
-      mode: flags.mode || 'pbr',
-      denoise: !flags['no-denoise'],
+      matFlag: flags.mat,
+      materialSource: flags.source,
       resolution: flags.res,
-      timeoutSec: Number(flags.timeout || 180),
+      quality: flags.quality,
+      width: parsePositiveInt(flags.width, 'width'),
+      height: parsePositiveInt(flags.height, 'height'),
+      samples: parsePositiveInt(flags.samples, 'samples'),
+      mode: flags.mode || 'pbr',
+      denoise: flags['no-denoise'] ? false : undefined,
+      offline: Boolean(flags.offline),
+      timeoutSec: parsePositiveInt(flags.timeout, 'timeout') || 180,
+      onProgress: (m) => { if (!asJson) console.log(`  - ${m}`); },
       onLog: (m) => { if (!asJson) console.log(`  [gpu] ${m}`); },
     });
     if (asJson) {
-      console.log(JSON.stringify(res, null, 2));
+      console.log(JSON.stringify(formatSuccessJson(cmd, res.data, res.warnings), null, 2));
     } else {
-      console.log(`[sculta-lookdev] OK (${res.durationSec}s) -> ${res.outPath} (${(res.bytes / 1024).toFixed(1)} KB)`);
-    }
-    return;
-  }
-
-  if (cmd === 'build') {
-    const fallbackFiles = [];
-    if (flags.fallback) {
-      for (const part of String(flags.fallback).split(',')) {
-        const idx = part.indexOf('=');
-        if (idx > 0) fallbackFiles.push({ label: part.slice(0, idx), src: path.resolve(part.slice(idx + 1)) });
-      }
-    }
-    if (!asJson) console.log(`[sculta-lookdev] Building static HTML bundle (${flags.res || '1k'})...`);
-    const res = await runBuild({
-      recipePath: target,
-      root: flags.root,
-      outDir: flags.out,
-      resolution: flags.res || '1k',
-      fallbackFiles,
-      offline: Boolean(flags.offline),
-      onProgress: (m) => { if (!asJson) console.log(`  ${m}`); },
-    });
-    if (asJson) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
+      const d = res.data;
       console.log(
-        `[sculta-lookdev] Static site ready: ${res.outDir} (${res.fileCount} files, ${(res.totalBytes / 1024 / 1024).toFixed(2)} MB, ${res.textureCount} textures, ${res.hdriCount} HDRIs, ${res.fallbackCount} fallback photos)`,
+        `[sculta-lookdev] OK (${d.durationSec}s, ${d.width}x${d.height} @ ${d.samples} spp, quality=${d.quality}) -> ${d.outPath} (${(d.bytes / 1024).toFixed(1)} KB)`,
       );
+      for (const w of res.warnings) console.warn(`  WARN [${w.code}]: ${w.message}`);
     }
     return;
   }
 
-  throw new Error(`Unknown command: ${cmd}`);
+  throw new LookdevError(ERROR_CODES.INVALID_ARGS, `Unknown command "${cmd}".`, {
+    hint: 'Valid commands: inspect, presets, render, serve, init, validate, fetch.',
+  });
 }
 
 main().catch((err) => {
   if (process.argv.includes('--json')) {
-    console.log(JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2));
+    console.log(JSON.stringify(formatErrorJson(currentCmd, err), null, 2));
   } else {
-    console.error(err.message || err);
+    if (err instanceof LookdevError) {
+      console.error(`ERROR [${err.code}]: ${err.message}`);
+      if (err.hint) console.error(`Hint: ${err.hint}`);
+    } else {
+      console.error(err?.message || err);
+    }
   }
   process.exit(1);
 });

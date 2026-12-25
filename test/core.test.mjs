@@ -4,794 +4,1176 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { execFile, spawn } from 'node:child_process';
+import net from 'node:net';
+import { promisify } from 'node:util';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
-import { inspectGlbFile, inspectGlbBuffer } from '../lib/glb-inspect.mjs';
-import { resolveLoadedMeshMaterialKey, resolveOidnWeightSpec } from '../lib/constants.mjs';
-import { matchMaterialPreset, generateRecipeFromGlb } from '../lib/material-presets.mjs';
-import { validateRecipe } from '../lib/recipe-validate.mjs';
-import { applyMetricBoxUVs } from '../lib/box-uv.mjs';
-import { verifyMagicBytes, fetchTextureAsset, fetchHdriAsset, resolveRecipeAssets } from '../lib/polyhaven.mjs';
-import { fetchOidnWeights, sha256Hex, WEIGHT_SOURCES } from '../lib/oidn.mjs';
-import { buildStaticBundle } from '../lib/builder.mjs';
-import { toWorkspaceUrlPath, isInsideDir, runServe } from '../lib/commands.mjs';
+import { ERROR_CODES, WARNING_CODES, LookdevError } from '../lib/core/errors.mjs';
+import { sha256Hex } from '../lib/core/hash.mjs';
 import {
-  DEFAULT_BUILD_RESOLUTION,
+  DEFAULT_RESOLUTION,
+  OIDN_WEIGHT_FILE,
   getEffectiveResolution,
-  getAssetCacheDir,
-  getAssetCacheUrl,
-  getOidnBaseUrl,
-  getOidnProfileForRecipe,
-} from '../lib/cache-paths.mjs';
+  getOidnWeightPath,
+  getOidnWeightUrl,
+  getPolyhavenAssetDir,
+  getPolyhavenAssetUrl,
+} from '../lib/core/cache.mjs';
+import { ensureOidnWeights } from '../lib/core/oidn.mjs';
+import { verifyMagicBytes, buildResolutionOrder, resolveRecipeAssets } from '../lib/core/polyhaven.mjs';
+import { inspectScultaGlbBuffer, inspectScultaGlbFile } from '../lib/core/sculta-glb.mjs';
+import {
+  MATERIAL_PRESETS,
+  ENVIRONMENT_PRESETS,
+  QUALITY_PRESETS,
+  normalizeMaterialSource,
+  resolveMaterialPreset,
+} from '../lib/core/presets.mjs';
+import {
+  VALID_MATERIAL_FIELDS,
+  parseInlineMaterials,
+  buildStarterRecipe,
+  buildSessionRecipe,
+  validateRecipe,
+} from '../lib/core/recipe.mjs';
+import { applyMetricBoxUVs } from '../lib/engine/box-uv.mjs';
+import { listProceduralMaterials } from '../lib/engine/procedural-materials.mjs';
+import { PKG_ROOT, isInsideDir, toWorkspaceUrlPath } from '../lib/runtime/workspace-paths.mjs';
+import { createStudioServer } from '../lib/runtime/server.mjs';
+import { prepareSession } from '../lib/runtime/workflows.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_ROOT = path.resolve(__dirname, '..');
-const NOBITA_GLB = path.join(PKG_ROOT, 'dist', 'nobita.glb');
-const STAGE_GLB = path.join(PKG_ROOT, 'dist', 'stage.glb');
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.join(PKG_ROOT, 'bin', 'cli.mjs');
 
-/** Builds a minimal valid binary glTF 2.0 (.glb) buffer in memory for deterministic tests. */
-function packGlb(gltf, binRaw = Buffer.alloc(0)) {
-  const binPad = (4 - (binRaw.length % 4)) % 4;
-  const binChunk = Buffer.concat([binRaw, Buffer.alloc(binPad)]);
-  const jsonRaw = Buffer.from(JSON.stringify(gltf), 'utf8');
+/** Packs a glTF 2.0 JSON object + binary buffer into a valid binary `.glb` Buffer. */
+function packGlb(gltfObj, binBuf = Buffer.alloc(0)) {
+  const jsonRaw = Buffer.from(JSON.stringify(gltfObj), 'utf8');
   const jsonPad = (4 - (jsonRaw.length % 4)) % 4;
   const jsonChunk = Buffer.concat([jsonRaw, Buffer.alloc(jsonPad, 0x20)]);
+  const binPad = (4 - (binBuf.length % 4)) % 4;
+  const binChunk = Buffer.concat([binBuf, Buffer.alloc(binPad, 0x00)]);
 
-  const totalLength = 12 + 8 + jsonChunk.length + 8 + binChunk.length;
-  const out = Buffer.alloc(totalLength);
-  out.writeUInt32LE(0x46546c67, 0);
-  out.writeUInt32LE(2, 4);
-  out.writeUInt32LE(totalLength, 8);
-  out.writeUInt32LE(jsonChunk.length, 12);
-  out.writeUInt32LE(0x4e4f534a, 16);
-  jsonChunk.copy(out, 20);
-  const binOff = 20 + jsonChunk.length;
-  out.writeUInt32LE(binChunk.length, binOff);
-  out.writeUInt32LE(0x004e4942, binOff + 4);
-  binChunk.copy(out, binOff + 8);
-  return out;
+  const totalLength = 12 + 8 + jsonChunk.length + (binChunk.length > 0 ? 8 + binChunk.length : 0);
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLength, 8);
+
+  const jsonHdr = Buffer.alloc(8);
+  jsonHdr.writeUInt32LE(jsonChunk.length, 0);
+  jsonHdr.writeUInt32LE(0x4e4f534a, 4);
+
+  if (binChunk.length === 0) return Buffer.concat([header, jsonHdr, jsonChunk]);
+
+  const binHdr = Buffer.alloc(8);
+  binHdr.writeUInt32LE(binChunk.length, 0);
+  binHdr.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, jsonHdr, jsonChunk, binHdr, binChunk]);
 }
 
-function buildFixtureGlb({ materials = ['wall_stucco', 'roof_tile', 'truss', 'ceramic', 'cloth', 'hair'], withUV = false } = {}) {
-  const floatsPerMat = 9;
-  const posArr = new Float32Array(materials.length * floatsPerMat);
-  const uvArr = withUV ? new Float32Array(materials.length * 6) : null;
-  for (let i = 0; i < materials.length; i++) {
-    const x0 = i * 3;
-    posArr.set([x0, 0, 0, x0 + 2, 0, 0, x0, 2, 0], i * floatsPerMat);
-    if (uvArr) uvArr.set([0, 0, 1, 0, 0, 1], i * 6);
-  }
-  const posBuf = Buffer.from(posArr.buffer);
-  const uvBuf = uvArr ? Buffer.from(uvArr.buffer) : Buffer.alloc(0);
-  const binRaw = Buffer.concat([posBuf, uvBuf]);
+/** Builds a rich Sculta 0.5.0-compliant GLB carrying named materials, UV, vcolor, embedded texture, camera, lights, unassigned part, and GPU instancing. */
+function buildSculta050FixtureGlb() {
+  const pos = new Float32Array([
+    0, 0, 0, 2, 0, 0, 0, 2, 0,
+  ]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const col = new Float32Array([1, 0.2, 0.2, 1, 0.2, 1, 0.2, 1, 0.2, 0.2, 1, 1]);
+  const idx = new Uint16Array([0, 1, 2]);
+  const instTrans = new Float32Array([
+    0, 0, 0,
+    3, 0, 0,
+    6, 0, 0,
+  ]);
 
-  const bufferViews = [{ buffer: 0, byteOffset: 0, byteLength: posBuf.length }];
-  if (withUV) bufferViews.push({ buffer: 0, byteOffset: posBuf.length, byteLength: uvBuf.length });
+  const parts = [
+    Buffer.from(pos.buffer),
+    Buffer.from(uv.buffer),
+    Buffer.from(col.buffer),
+    Buffer.from(idx.buffer),
+    Buffer.alloc(2), // 4-byte align
+    Buffer.from(instTrans.buffer),
+  ];
+  const bin = Buffer.concat(parts);
 
-  const accessors = [];
-  const primitives = [];
-  for (let i = 0; i < materials.length; i++) {
-    const posAccIdx = accessors.length;
-    accessors.push({ bufferView: 0, byteOffset: i * floatsPerMat * 4, componentType: 5126, count: 3, type: 'VEC3' });
-    const attrs = { POSITION: posAccIdx };
-    if (withUV) {
-      const uvAccIdx = accessors.length;
-      accessors.push({ bufferView: 1, byteOffset: i * 6 * 4, componentType: 5126, count: 3, type: 'VEC2' });
-      attrs.TEXCOORD_0 = uvAccIdx;
-    }
-    primitives.push({ attributes: attrs, material: i });
-  }
+  const offPos = 0;
+  const offUv = pos.byteLength;
+  const offCol = offUv + uv.byteLength;
+  const offIdx = offCol + col.byteLength;
+  const offInst = offIdx + idx.byteLength + 2;
 
-  return packGlb(
-    {
-      asset: { version: '2.0', generator: 'sculta-lookdev-test' },
-      scene: 0,
-      scenes: [{ nodes: [0] }],
-      nodes: [{ mesh: 0, translation: [0, 1, 0] }],
-      meshes: [{ primitives }],
-      materials: materials.map((name) => ({
-        name,
-        pbrMetallicRoughness: { baseColorFactor: [0.8, 0.75, 0.7, 1], roughnessFactor: 0.6, metallicFactor: 0.1 },
-      })),
-      buffers: [{ byteLength: binRaw.length }],
-      bufferViews,
-      accessors,
+  const gltf = {
+    asset: {
+      version: '2.0',
+      generator: 'sculta-core 0.5',
+      extras: { sculta_yup: true },
     },
-    binRaw,
-  );
-}
-
-test('inspectGlbBuffer supports TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN, unnamed materials, glTF defaults, and rejects compressed GLBs', async () => {
-  // 1) Standard TRIANGLES + transform + UV presence
-  const fixture = inspectGlbBuffer(buildFixtureGlb(), 'fixture.glb');
-  assert.equal(fixture.totalTriangles, 6);
-  assert.equal(fixture.materials.length, 6);
-  assert.equal(fixture.hasAnyUV, false);
-  assert.ok(Math.abs(fixture.bbox.min[1] - 1) < 1e-5);
-  assert.ok(Math.abs(fixture.bbox.max[1] - 3) < 1e-5);
-  assert.ok(fixture.materials.every((m) => Math.abs(m.area - 2.0) < 1e-5 && m.triangles === 1));
-
-  // 2) TRIANGLE_STRIP (mode 5): 4 vertices forming a 2x2 quad (2 tris, area = 4.0)
-  const stripPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0, 2, 2, 0]);
-  const stripBuf = packGlb(
-    {
-      asset: { version: '2.0' },
-      scene: 0,
-      scenes: [{ nodes: [0] }],
-      nodes: [{ mesh: 0 }],
-      meshes: [{ name: 'Quad', primitives: [{ attributes: { POSITION: 0 }, mode: 5, material: 0 }] }],
-      materials: [{ pbrMetallicRoughness: {} }], // omit factors -> must follow glTF 2.0 defaults (1, 1, 1)
-      buffers: [{ byteLength: stripPos.byteLength }],
-      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: stripPos.byteLength }],
-      accessors: [{ bufferView: 0, componentType: 5126, count: 4, type: 'VEC3' }],
-    },
-    Buffer.from(stripPos.buffer),
-  );
-  const stripRes = inspectGlbBuffer(stripBuf, 'strip.glb');
-  assert.equal(stripRes.totalTriangles, 2);
-  assert.ok(Math.abs(stripRes.materials[0].area - 4.0) < 1e-5);
-  assert.deepEqual(stripRes.materials[0].baseColor, [1, 1, 1]);
-  assert.equal(stripRes.materials[0].metallic, 1);
-  assert.equal(stripRes.materials[0].roughness, 1);
-
-  // 3) TRIANGLE_FAN (mode 6): 4 vertices forming a 2x2 quad (2 tris, area = 4.0)
-  const fanPos = new Float32Array([0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0]);
-  const fanBuf = packGlb(
-    {
-      asset: { version: '2.0' },
-      scene: 0,
-      scenes: [{ nodes: [0] }],
-      nodes: [{ mesh: 0 }],
-      meshes: [{ name: 'FanQuad', primitives: [{ attributes: { POSITION: 0 }, mode: 6, material: 0 }] }],
-      materials: [{ name: 'fan_mat' }],
-      buffers: [{ byteLength: fanPos.byteLength }],
-      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: fanPos.byteLength }],
-      accessors: [{ bufferView: 0, componentType: 5126, count: 4, type: 'VEC3' }],
-    },
-    Buffer.from(fanPos.buffer),
-  );
-  const fanRes = inspectGlbBuffer(fanBuf, 'fan.glb');
-  assert.equal(fanRes.totalTriangles, 2);
-  assert.ok(Math.abs(fanRes.materials[0].area - 4.0) < 1e-5);
-
-  // 4) Unnamed material[0] + explicit material[1].name = "material_0" must NEVER collide
-  const twoMatPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0, 3, 0, 0, 5, 0, 0, 3, 2, 0]);
-  const twoMatBuf = packGlb(
-    {
-      asset: { version: '2.0' },
-      scene: 0,
-      scenes: [{ nodes: [0] }],
-      nodes: [{ mesh: 0 }],
-      meshes: [
-        {
-          name: 'SharedMesh',
-          primitives: [
-            { attributes: { POSITION: 0 }, material: 0 },
-            { attributes: { POSITION: 1 }, material: 1 },
-          ],
-        },
-      ],
-      materials: [
-        { pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] } },
-        { name: 'material_0', pbrMetallicRoughness: { baseColorFactor: [0, 0, 1, 1] } },
-      ],
-      buffers: [{ byteLength: twoMatPos.byteLength }],
-      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: twoMatPos.byteLength }],
-      accessors: [
-        { bufferView: 0, byteOffset: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [2, 2, 0] },
-        { bufferView: 0, byteOffset: 36, componentType: 5126, count: 3, type: 'VEC3', min: [3, 0, 0], max: [5, 2, 0] },
-      ],
-    },
-    Buffer.from(twoMatPos.buffer),
-  );
-  const twoMatRes = inspectGlbBuffer(twoMatBuf, 'unnamed.glb');
-  assert.equal(twoMatRes.materials.length, 2);
-  assert.deepEqual(
-    twoMatRes.materials.map((m) => m.name).sort(),
-    ['@mat:0', 'material_0'],
-  );
-  assert.ok(twoMatRes.materials.every((m) => Math.abs(m.area - 2.0) < 1e-5));
-
-  const loader = new GLTFLoader();
-  const parseWithThree = async (buf) => {
-    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    const gltf = await new Promise((resolve, reject) => loader.parse(ab, '', resolve, reject));
-    const keys = [];
-    gltf.scene.traverse((obj) => {
-      if (obj.isMesh) keys.push(resolveLoadedMeshMaterialKey(obj, gltf.parser));
-    });
-    return keys.sort();
-  };
-  assert.deepEqual(await parseWithThree(twoMatBuf), ['@mat:0', 'material_0']);
-
-  // 4b) Unassigned primitives (no `material` field) on BOTH fully unnamed node/mesh AND "House Node.001"
-  const unassignedPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]);
-  const makeUnassignedGlb = (nodeName) =>
-    packGlb(
-      {
-        asset: { version: '2.0' },
-        scene: 0,
-        scenes: [{ nodes: [0] }],
-        nodes: [nodeName ? { name: nodeName, mesh: 0 } : { mesh: 0 }],
-        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
-        buffers: [{ byteLength: unassignedPos.byteLength }],
-        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: unassignedPos.byteLength }],
-        accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [2, 2, 0] }],
+    extensionsUsed: [
+      'KHR_lights_punctual',
+      'KHR_materials_transmission',
+      'KHR_materials_ior',
+      'KHR_materials_emissive_strength',
+      'EXT_mesh_gpu_instancing',
+    ],
+    extensions: {
+      KHR_lights_punctual: {
+        lights: [
+          { name: 'sun_main', type: 'directional', color: [1, 0.95, 0.85], intensity: 3.0 },
+          { name: 'lamp_key', type: 'point', color: [1, 0.8, 0.5], intensity: 12.0, range: 8.0 },
+          {
+            name: 'spot_fill',
+            type: 'spot',
+            color: [0.8, 0.9, 1],
+            intensity: 20.0,
+            spot: { innerConeAngle: 0.2, outerConeAngle: 0.5 },
+          },
+        ],
       },
-      Buffer.from(unassignedPos.buffer),
-    );
+    },
+    scene: 0,
+    scenes: [{ nodes: [0, 1, 2, 3, 4, 5, 6] }],
+    cameras: [
+      {
+        name: 'hero_cam',
+        type: 'perspective',
+        perspective: { yfov: (40 * Math.PI) / 180, znear: 0.1, zfar: 200 },
+      },
+    ],
+    images: [{ uri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }],
+    textures: [{ source: 0 }],
+    materials: [
+      {
+        name: 'painted_wall',
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.8, 0.7, 0.6, 1],
+          metallicFactor: 0.0,
+          roughnessFactor: 0.85,
+          baseColorTexture: { index: 0 },
+        },
+      },
+      {
+        name: 'tinted_glass',
+        alphaMode: 'BLEND',
+        doubleSided: true,
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.5, 0.7, 0.9, 0.8],
+          metallicFactor: 0.0,
+          roughnessFactor: 0.05,
+        },
+        emissiveFactor: [0.2, 0.3, 0.4],
+        extensions: {
+          KHR_materials_transmission: { transmissionFactor: 0.85 },
+          KHR_materials_ior: { ior: 1.52 },
+          KHR_materials_emissive_strength: { emissiveStrength: 2.5 },
+        },
+      },
+    ],
+    nodes: [
+      { name: 'WallPart', mesh: 0 },
+      { name: 'GlassPart', mesh: 1 },
+      { name: 'BareBracket', mesh: 2 },
+      {
+        name: 'InstancedPillar',
+        mesh: 0,
+        extensions: {
+          EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 4 } },
+        },
+      },
+      { name: 'hero_cam', camera: 0, translation: [4, 2, 8], rotation: [0, 0, 0, 1] },
+      { name: 'sun_main', translation: [5, 10, 5], rotation: [-0.3826834, 0, 0, 0.9238795], extensions: { KHR_lights_punctual: { light: 0 } } },
+      { name: 'spot_fill', translation: [2, 3, 2], rotation: [0, 0, 0, 1], extensions: { KHR_lights_punctual: { light: 2 } } },
+    ],
+    meshes: [
+      {
+        name: 'WallMesh',
+        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 3, material: 0, mode: 4 }],
+      },
+      {
+        name: 'GlassMesh',
+        primitives: [{ attributes: { POSITION: 0, COLOR_0: 2 }, indices: 3, material: 1, mode: 4 }],
+      },
+      {
+        name: 'BareMesh',
+        primitives: [{ attributes: { POSITION: 0 }, indices: 3, mode: 4 }],
+      },
+    ],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: offPos, byteLength: pos.byteLength },
+      { buffer: 0, byteOffset: offUv, byteLength: uv.byteLength },
+      { buffer: 0, byteOffset: offCol, byteLength: col.byteLength },
+      { buffer: 0, byteOffset: offIdx, byteLength: idx.byteLength },
+      { buffer: 0, byteOffset: offInst, byteLength: instTrans.byteLength },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [2, 2, 0] },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC4' },
+      { bufferView: 3, componentType: 5123, count: 3, type: 'SCALAR' },
+      { bufferView: 4, componentType: 5126, count: 3, type: 'VEC3' },
+    ],
+  };
 
-  const anonUnassigned = makeUnassignedGlb(null);
-  assert.deepEqual(inspectGlbBuffer(anonUnassigned, 'anon.glb').materials.map((m) => m.name), ['@mesh:0:prim:0']);
-  assert.deepEqual(await parseWithThree(anonUnassigned), ['@mesh:0:prim:0']);
+  return packGlb(gltf, bin);
+}
 
-  const dottedUnassigned = makeUnassignedGlb('House Node.001');
-  assert.deepEqual(inspectGlbBuffer(dottedUnassigned, 'dotted.glb').materials.map((m) => m.name), ['@mesh:0:prim:0']);
-  assert.deepEqual(await parseWithThree(dottedUnassigned), ['@mesh:0:prim:0']);
+test('1. Architecture layering discipline: core has zero runtime/engine deps and engine has zero node:* deps', async () => {
+  const coreFiles = (await fsp.readdir(path.join(PKG_ROOT, 'lib', 'core'))).filter((f) => f.endsWith('.mjs'));
+  for (const f of coreFiles) {
+    const src = await fsp.readFile(path.join(PKG_ROOT, 'lib', 'core', f), 'utf8');
+    assert.ok(!src.includes('node:http'), `lib/core/${f} must not import node:http`);
+    assert.ok(!src.includes('node:child_process'), `lib/core/${f} must not import node:child_process`);
+    assert.ok(!src.includes('../runtime/'), `lib/core/${f} must not depend on lib/runtime`);
+    assert.ok(!src.includes('../engine/'), `lib/core/${f} must not depend on lib/engine`);
+  }
 
-  // 5) Draco-compressed GLB rejected explicitly
-  const dracoBuf = packGlb({
-    asset: { version: '2.0' },
-    extensionsRequired: ['KHR_draco_mesh_compression'],
-  });
-  assert.throws(() => inspectGlbBuffer(dracoBuf, 'draco.glb'), /KHR_draco_mesh_compression/i);
-  assert.throws(() => inspectGlbBuffer(Buffer.from('not-a-glb')), /valid binary GLB|too small/i);
+  const engineFiles = (await fsp.readdir(path.join(PKG_ROOT, 'lib', 'engine'))).filter((f) => f.endsWith('.mjs'));
+  for (const f of engineFiles) {
+    const src = await fsp.readFile(path.join(PKG_ROOT, 'lib', 'engine', f), 'utf8');
+    assert.ok(!src.includes('from \'node:'), `lib/engine/${f} must remain browser-safe (no node:* imports)`);
+    assert.ok(!src.includes('../runtime/'), `lib/engine/${f} must not depend on lib/runtime`);
+  }
+});
 
-  // 6) Real sample GLBs shipped inside the repo (always run on a fresh clone!)
-  const nobita = await inspectGlbFile(NOBITA_GLB);
+test('2. Sculta 0.5.0 GLB contract: materials, embedded textures, vcolor, unassigned parts, cameras, lights, instancing', () => {
+  const buf = buildSculta050FixtureGlb();
+  const info = inspectScultaGlbBuffer(buf, 'sculta050.glb');
+
+  assert.equal(info.sculta.isSculta, true);
+  assert.equal(info.sculta.yUp, true);
+  assert.equal(info.hasAnyUV, true);
+  assert.equal(info.allHaveUV, false);
+  assert.equal(info.hasAnyVertexColors, true);
+  assert.equal(info.hasAnyEmbeddedTexture, true);
+  assert.equal(info.instanceCount, 6); // 1 wall + 1 glass + 1 bare + 3 instanced pillars
+  assert.equal(info.totalTriangles, 6);
+  // Instanced pillar extends X up to 6 + 2 = 8
+  assert.equal(info.bbox.max[0], 8);
+
+  const wall = info.materials.find((m) => m.name === 'painted_wall');
+  const glass = info.materials.find((m) => m.name === 'tinted_glass');
+  assert.ok(wall && wall.hasBaseColorTexture && wall.hasUV);
+  assert.ok(glass && glass.hasVertexColors && glass.transmission === 0.85 && glass.ior === 1.52 && glass.emissiveStrength === 2.5);
+  assert.equal(glass.alphaMode, 'BLEND');
+  assert.equal(glass.doubleSided, true);
+
+  // Unassigned bare part reported separately, NOT polluted into materials
+  assert.equal(info.unassignedParts.length, 1);
+  assert.equal(info.unassignedParts[0].partName, 'BareBracket');
+
+  // Sculta 0.5.0 camera & KHR_lights_punctual extracted cleanly
+  assert.equal(info.cameras.length, 1);
+  assert.equal(info.cameras[0].name, 'hero_cam');
+  assert.equal(info.cameras[0].fov, 40);
+  assert.deepEqual(info.cameras[0].position, [4, 2, 8]);
+
+  assert.equal(info.lights.length, 2);
+  assert.equal(info.lights[0].type, 'directional');
+  assert.equal(info.lights[0].name, 'sun_main');
+  assert.equal(info.lights[1].type, 'spot');
+  assert.ok(info.lights[1].outerConeDeg > info.lights[1].innerConeDeg);
+});
+
+test('3. Sculta GLB fail-fast contract rejects unnamed materials, compressed GLB, sparse accessors, and non-TRIANGLES', () => {
+  const pos = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer);
+  const makeSimpleGlb = (mutate) => {
+    const gltf = {
+      asset: { version: '2.0', generator: 'test' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'N', mesh: 0 }],
+      meshes: [{ name: 'M', primitives: [{ attributes: { POSITION: 0 }, material: 0, mode: 4 }] }],
+      materials: [{ name: 'valid_mat', pbrMetallicRoughness: {} }],
+      buffers: [{ byteLength: pos.length }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: pos.length }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' }],
+    };
+    mutate(gltf);
+    return packGlb(gltf, pos);
+  };
+
+  assert.throws(
+    () => inspectScultaGlbBuffer(makeSimpleGlb((g) => { g.materials[0].name = ''; })),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.UNNAMED_MATERIAL,
+  );
+  assert.throws(
+    () => inspectScultaGlbBuffer(makeSimpleGlb((g) => { g.extensionsRequired = ['KHR_draco_mesh_compression']; })),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.UNSUPPORTED_GLB,
+  );
+  assert.throws(
+    () => inspectScultaGlbBuffer(makeSimpleGlb((g) => { g.meshes[0].primitives[0].mode = 5; })),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.UNSUPPORTED_GLB,
+  );
+  assert.throws(
+    () => inspectScultaGlbBuffer(makeSimpleGlb((g) => { g.accessors[0].sparse = { count: 1 }; })),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.UNSUPPORTED_GLB,
+  );
+
+  // Z-up model produces explicit warning
+  const zupInfo = inspectScultaGlbBuffer(makeSimpleGlb((g) => { g.asset.extras = { sculta_yup: false }; }));
+  assert.equal(zupInfo.sculta.yUp, false);
+  assert.ok(zupInfo.warnings.some((w) => w.code === WARNING_CODES.ZUP_MODEL));
+});
+
+test('4. Bundled sample Sculta GLBs (showcase050.glb, nobita.glb & stage.glb) pass strict v1.0 contract', async () => {
+  const showcase = await inspectScultaGlbFile(path.join(PKG_ROOT, 'dist', 'showcase050.glb'));
+  assert.equal(showcase.sculta.isSculta, true);
+  assert.equal(showcase.sculta.yUp, true);
+  assert.equal(showcase.hasAnyUV, true);
+  assert.equal(showcase.hasAnyVertexColors, true);
+  assert.equal(showcase.instanceCount, 10);
+  assert.equal(showcase.cameras.length, 1);
+  assert.equal(showcase.cameras[0].name, 'sculta_hero');
+  assert.deepEqual(showcase.cameras[0].up, [0, 1, 0]);
+  assert.equal(showcase.lights.length, 2);
+  assert.equal(showcase.lights[0].type, 'directional');
+  assert.equal(showcase.lights[1].type, 'point');
+  assert.equal(showcase.unassignedParts.length, 1);
+  assert.equal(showcase.unassignedParts[0].partName, 'bare_pin');
+
+  const nobita = await inspectScultaGlbFile(path.join(PKG_ROOT, 'dist', 'nobita.glb'));
   assert.ok(nobita.totalTriangles > 5000);
   assert.ok(nobita.materials.length >= 20);
-  assert.equal(nobita.hasAnyUV, false);
+  assert.equal(nobita.unassignedParts.length, 0);
 
-  const stage = await inspectGlbFile(STAGE_GLB);
-  assert.ok(stage.totalTriangles > 10000);
-  const stageMatNames = new Set(stage.materials.map((m) => m.name));
-  assert.ok(stageMatNames.has('truss'));
-  assert.ok(stageMatNames.has('brass'));
-  assert.ok(stageMatNames.has('ceramic'));
-});
+  const stage = await inspectScultaGlbFile(path.join(PKG_ROOT, 'dist', 'stage.glb'));
+  assert.ok(stage.totalTriangles > 100);
+  assert.ok(stage.materials.length >= 5);
 
-test('matchMaterialPreset resolves compound & conflicting material names accurately across backends', () => {
-  const cases = [
-    ['frosted_glass', 'frosted_glass'],
-    ['window_frame', 'metal'],
-    ['windowFrame', 'metal'],
-    ['wood_frame', 'wood'],
-    ['wooden_window_frame', 'wood'],
-    ['wooden_ceiling', 'wood'],
-    ['concrete_floor', 'concrete'],
-    ['stone_floor', 'stone'],
-    ['tile_floor', 'tile'],
-    ['metal_floor', 'metal'],
-    ['brick_wall', 'stone'],
-    ['lamp_post', 'metal'],
-    ['roof_tile', 'roof'],
-    ['porch_lamp', 'emissive'],
-    ['win_glass', 'glass'],
-    ['window', 'glass'],
-    ['truss', 'metal'],
-    ['ceramic', 'ceramic_clay'],
-    ['vase', 'ceramic_clay'],
-    ['ceramic_vase', 'ceramic_clay'],
-    ['cloth', 'cloth'],
-    ['hair', null],
-  ];
-
-  for (const source of ['procedural', 'polyhaven']) {
-    for (const [name, expected] of cases) {
-      const hit = matchMaterialPreset({ name, baseColor: [0.6, 0.6, 0.6], alpha: 1, metallic: 0.1, roughness: 0.6 }, source);
-      assert.equal(hit?.presetId ?? null, expected, `source=${source}, material="${name}"`);
+  // Real Three.js GLTFLoader round-trip on Sculta 0.5.0 showcase050.glb
+  const rawBuf = await fsp.readFile(path.join(PKG_ROOT, 'dist', 'showcase050.glb'));
+  const arrayBuf = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength);
+  const loaded = await new Promise((resolve, reject) => new GLTFLoader().parse(arrayBuf, '', resolve, reject));
+  const runtimeMatNames = new Set();
+  let runtimeDirLights = 0;
+  let runtimePointLights = 0;
+  let cornerStudNodes = 0;
+  loaded.scene.traverse((obj) => {
+    if (obj.isDirectionalLight) runtimeDirLights++;
+    if (obj.isPointLight) runtimePointLights++;
+    if (obj.isMesh && obj.name.startsWith('corner_stud_')) cornerStudNodes++;
+    if (obj.isMesh && obj.material) {
+      const assoc = loaded.parser?.associations?.get(obj.material);
+      if (Number.isInteger(assoc?.materials)) {
+        const nm = loaded.parser?.json?.materials?.[assoc.materials]?.name?.trim();
+        if (nm) runtimeMatNames.add(nm);
+      }
     }
-  }
-});
-
-test('generateRecipeFromGlb and validateRecipe catch schema errors, non-finite vectors, and invalid lights', async () => {
-  const stage = await inspectGlbFile(STAGE_GLB);
-  const { recipe, matched, unmatched } = generateRecipeFromGlb(stage, {
-    modelUrl: '/dist/stage.glb',
-    source: 'procedural',
   });
-  assert.equal(recipe.uvMode, 'auto');
-  assert.ok(matched.some((m) => m.name === 'truss' && m.preset === 'metal'));
-  assert.ok(unmatched.some((u) => u.name === 'hair'));
+  assert.deepEqual(
+    [...runtimeMatNames].sort(),
+    showcase.materials.map((m) => m.name).sort(),
+    'Runtime Three.js GLTFLoader material names must match inspector 100%',
+  );
+  assert.equal(runtimeDirLights, 1);
+  assert.equal(runtimePointLights, 1);
+  assert.equal(cornerStudNodes, 4, 'showcase050.glb exports 4 shared-mesh corner_stud nodes');
 
-  const okRes = validateRecipe(recipe, { workspaceRoot: PKG_ROOT, glbInspection: stage });
-  assert.equal(okRes.valid, true);
-  assert.ok(okRes.unmatchedInModel.some((u) => u.name === 'hair'));
-
-  const badRecipe = {
-    model: '/dist/nobita.glb',
-    uvMode: 'invalid_mode',
-    defaultEnvironment: 'missing_env',
-    defaultCamera: 'hero',
-    render: { oidnWeights: 'unknown_weights.tza' },
-    environments: { afternoon: {} },
-    cameras: {
-      hero: { position: [1, Number.NaN, 3], target: ['0', 0, 0], fov: 200 },
-    },
-    lights: [
-      { type: 'area', position: [1, 2], intensity: -5, decay: 'oops', distance: -1, enabled: 'yes' },
-      { type: 'spot', angleDeg: -50, penumbra: 1.5, radius: -2, visibleToCameraRays: 1 },
-      { type: 'rect', position: [0, 3, 0], width: 0, height: -2 },
+  // Real Three.js GLTFLoader round-trip on fixture carrying EXT_mesh_gpu_instancing + COLOR_0 + transmission/IOR
+  const instPos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const instCol = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+  const instTrans = new Float32Array([0, 0, 0, 2, 0, 0, 4, 0, 0]);
+  const instBin = Buffer.concat([Buffer.from(instPos.buffer), Buffer.from(instCol.buffer), Buffer.from(instTrans.buffer)]);
+  const fxBuf = packGlb({
+    asset: { version: '2.0', generator: 'sculta-core 0.5', extras: { sculta_yup: true } },
+    extensionsUsed: ['EXT_mesh_gpu_instancing', 'KHR_materials_transmission', 'KHR_materials_ior'],
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    materials: [{
+      name: 'inst_glass',
+      pbrMetallicRoughness: { baseColorFactor: [0.9, 0.95, 1, 1], roughnessFactor: 0.05, metallicFactor: 0 },
+      extensions: {
+        KHR_materials_transmission: { transmissionFactor: 0.85 },
+        KHR_materials_ior: { ior: 1.52 },
+      },
+    }],
+    nodes: [{
+      name: 'InstancedGlass',
+      mesh: 0,
+      extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } },
+    }],
+    meshes: [{ name: 'Tri', primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, material: 0, mode: 4 }] }],
+    buffers: [{ byteLength: instBin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: instPos.byteLength },
+      { buffer: 0, byteOffset: instPos.byteLength, byteLength: instCol.byteLength },
+      { buffer: 0, byteOffset: instPos.byteLength + instCol.byteLength, byteLength: instTrans.byteLength },
     ],
-    materials: { typo_wall_name: { tint: [1, 1, 1] } },
-  };
-  const badRes = validateRecipe(badRecipe, { workspaceRoot: PKG_ROOT, glbInspection: stage });
-  assert.equal(badRes.valid, false);
-  assert.ok(badRes.errors.some((e) => e.includes('uvMode')));
-  assert.ok(badRes.errors.some((e) => e.includes('oidnWeights')));
-  assert.ok(badRes.errors.some((e) => e.includes('defaultEnvironment')));
-  assert.ok(badRes.errors.some((e) => e.includes('position') && e.includes('3 finite numbers')));
-  assert.ok(badRes.errors.some((e) => e.includes('target') && e.includes('3 finite numbers')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('invalid type')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('intensity')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('decay')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('distance')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('enabled')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('angleDeg')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('penumbra')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('radius')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('visibleToCameraRays')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[2]') && e.includes('width')));
-  assert.ok(badRes.unusedInRecipe.includes('typo_wall_name'));
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC4' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC3' },
+    ],
+  }, instBin);
+  const fxArrayBuf = fxBuf.buffer.slice(fxBuf.byteOffset, fxBuf.byteOffset + fxBuf.byteLength);
+  const fxLoaded = await new Promise((resolve, reject) => new GLTFLoader().parse(fxArrayBuf, '', resolve, reject));
+  let fxInstancedCount = 0;
+  let fxInstanceTotal = 0;
+  let fxHasVColor = false;
+  let fxTransmission = 0;
+  fxLoaded.scene.traverse((obj) => {
+    if (obj.isInstancedMesh) {
+      fxInstancedCount++;
+      fxInstanceTotal += obj.count;
+    }
+    if (obj.isMesh && obj.geometry?.attributes?.color) fxHasVColor = true;
+    if (obj.isMesh && obj.material?.transmission) fxTransmission = obj.material.transmission;
+  });
+  assert.equal(fxInstancedCount, 1, 'EXT_mesh_gpu_instancing must load as THREE.InstancedMesh');
+  assert.equal(fxInstanceTotal, 3, 'InstancedMesh count must match TRANSLATION accessor length');
+  assert.equal(fxHasVColor, true, 'COLOR_0 vertex colors must survive GLTFLoader.parse');
+  assert.ok(Math.abs(fxTransmission - 0.85) < 1e-4, 'KHR_materials_transmission must survive GLTFLoader.parse');
 });
 
-test('applyMetricBoxUVs honors auto, keep, and box modes with true metric scaling', () => {
-  const geom1 = new THREE.BoxGeometry(2, 4, 2);
-  geom1.deleteAttribute('uv');
-  const mesh1 = new THREE.Mesh(geom1, new THREE.MeshStandardMaterial());
-  const r1 = applyMetricBoxUVs(THREE, mesh1, 2.0, 0, 'auto');
-  assert.equal(r1.modeApplied, 'box');
-  const uv1 = mesh1.geometry.attributes.uv;
-  let maxV = -Infinity, minV = Infinity;
-  for (let i = 0; i < uv1.count; i++) {
-    maxV = Math.max(maxV, uv1.getY(i));
-    minV = Math.min(minV, uv1.getY(i));
+test('5. Explicit preset catalog integrity (zero heuristic guesser) & session recipe normalization', () => {
+  const procGenerators = new Set(listProceduralMaterials());
+  for (const presetId of Object.keys(MATERIAL_PRESETS)) {
+    const procSpec = resolveMaterialPreset(presetId, { source: 'procedural' });
+    const phSpec = resolveMaterialPreset(presetId, { source: 'polyhaven' });
+    if (procSpec.procedural) {
+      assert.ok(procGenerators.has(procSpec.procedural.type), `Preset "${presetId}" uses unknown procedural type "${procSpec.procedural.type}"`);
+    }
+    assert.equal(typeof phSpec.roughness, 'number');
   }
-  assert.ok(Math.abs((maxV - minV) - 2.0) < 1e-4);
 
-  const geom2 = new THREE.BoxGeometry(2, 2, 2);
-  const origU0 = geom2.attributes.uv.getX(0);
-  const mesh2 = new THREE.Mesh(geom2, new THREE.MeshStandardMaterial());
-  assert.equal(applyMetricBoxUVs(THREE, mesh2, 2.0, 0, 'auto').modeApplied, 'kept');
-  assert.equal(mesh2.geometry.attributes.uv.getX(0), origU0);
-  assert.equal(applyMetricBoxUVs(THREE, mesh2, 1.0, 0, 'box').modeApplied, 'box');
+  assert.throws(
+    () => resolveMaterialPreset('not_a_real_preset'),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.UNKNOWN_PRESET,
+  );
+  // Strict material source validation (no silent fallback to procedural)
+  assert.throws(
+    () => normalizeMaterialSource('typo', ERROR_CODES.INVALID_ARGS),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => resolveMaterialPreset('stone', { source: 'typo' }),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.INVALID_RECIPE,
+  );
+  assert.throws(
+    () => parseInlineMaterials('painted_wall=plaster', 'typo'),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  const parsedInline = parseInlineMaterials(['painted_wall=plaster', 'tinted_glass=glass'], 'procedural');
+  assert.deepEqual(Object.keys(parsedInline), ['painted_wall', 'tinted_glass']);
+
+  // Session recipe for direct Sculta 0.5.0 GLB inherits model camera & keeps model sun()
+  const info = inspectScultaGlbBuffer(buildSculta050FixtureGlb(), 'sculta050.glb');
+  const { sessionRecipe, effective } = buildSessionRecipe({
+    rawRecipe: null,
+    inspection: info,
+    modelUrl: '/sculta050.glb',
+    inlineMaterials: parsedInline,
+  });
+
+  assert.equal(effective.quality, 'fast');
+  assert.equal(effective.width, QUALITY_PRESETS.fast.width);
+  assert.equal(effective.samples, QUALITY_PRESETS.fast.samples);
+  assert.equal(effective.resolution, DEFAULT_RESOLUTION);
+  assert.equal(effective.camera, 'hero_cam');
+  assert.equal(sessionRecipe.cameras.hero_cam.source, 'model');
+  assert.equal(sessionRecipe.environments[effective.env]._explicitSun, false);
+
+  // Unified materialSource precedence: per-material source > CLI --source > recipe.materialSource > procedural
+  const phRecipeRun = buildSessionRecipe({
+    rawRecipe: {
+      model: '/sculta050.glb',
+      materialSource: 'polyhaven',
+      materials: {
+        a_str: 'plaster',
+        b_obj: { preset: 'stone' },
+        c_pin: { preset: 'wood_plank', source: 'procedural' },
+      },
+    },
+    inspection: info,
+    modelUrl: '/sculta050.glb',
+  });
+  assert.ok(phRecipeRun.sessionRecipe.materials.a_str.polyhaven, 'String material must respect recipe.materialSource');
+  assert.ok(phRecipeRun.sessionRecipe.materials.b_obj.polyhaven, 'Object material must respect recipe.materialSource');
+  assert.ok(phRecipeRun.sessionRecipe.materials.c_pin.procedural, 'Per-material source must win over recipe.materialSource');
+
+  const cliOverrideRun = buildSessionRecipe({
+    rawRecipe: {
+      model: '/sculta050.glb',
+      materialSource: 'polyhaven',
+      materials: {
+        a_str: 'plaster',
+        b_obj: { preset: 'stone' },
+        c_pin: { preset: 'wood_plank', source: 'polyhaven' },
+      },
+    },
+    inspection: info,
+    modelUrl: '/sculta050.glb',
+    materialSource: 'procedural',
+  });
+  assert.ok(cliOverrideRun.sessionRecipe.materials.a_str.procedural, 'CLI --source must override recipe.materialSource for string material');
+  assert.ok(cliOverrideRun.sessionRecipe.materials.b_obj.procedural, 'CLI --source must override recipe.materialSource for object material');
+  assert.ok(cliOverrideRun.sessionRecipe.materials.c_pin.polyhaven, 'Per-material source must win over CLI --source');
+
+  // Explicit --env golden overrides model sun identically for direct .glb AND starter recipe with environment:"golden"
+  const goldenDirect = buildSessionRecipe({
+    rawRecipe: null,
+    inspection: info,
+    modelUrl: '/sculta050.glb',
+    envKey: 'golden',
+  });
+  assert.equal(goldenDirect.effective.env, 'golden');
+  assert.equal(goldenDirect.sessionRecipe.environments.golden._explicitSun, true);
+
+  const goldenStarter = buildStarterRecipe(info, { modelUrl: '/sculta050.glb', environment: 'golden' });
+  const goldenFromRecipe = buildSessionRecipe({
+    rawRecipe: goldenStarter,
+    inspection: info,
+    modelUrl: '/sculta050.glb',
+    envKey: 'golden',
+  });
+  assert.equal(goldenFromRecipe.effective.env, 'golden');
+  assert.equal(
+    goldenFromRecipe.sessionRecipe.environments.golden._explicitSun,
+    goldenDirect.sessionRecipe.environments.golden._explicitSun,
+    'Explicit --env must apply identical sun policy on both direct .glb and recipe inputs',
+  );
+
+  // Starter recipe validates resolution strictly and imports model camera
+  assert.throws(
+    () => buildStarterRecipe(info, { modelUrl: '/sculta050.glb', resolution: '8k' }),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  const starter = buildStarterRecipe(info, { modelUrl: '/sculta050.glb' });
+  assert.equal(starter.defaultCamera, 'hero_cam');
+  assert.equal(starter.cameras, undefined);
 });
 
-test('verifyMagicBytes and Poly Haven cache enforce strict offline SHA-256 and backfill legacy manifests', async () => {
-  const jpgBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
-  const hdrBuf = Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n' + 'A'.repeat(32));
-  assert.equal(verifyMagicBytes(jpgBuf, '.jpg'), true);
-  assert.equal(verifyMagicBytes(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(32)]), '.png'), true);
-  assert.equal(verifyMagicBytes(hdrBuf, '.hdr'), true);
-  assert.equal(verifyMagicBytes(Buffer.from('<html>404 Not Found</html>'), '.jpg'), false);
-  assert.equal(verifyMagicBytes(Buffer.from('version https://git-lfs.github.com/spec/v1'), '.hdr'), false);
+test('6. Recipe validation covers full lights fields, material fields, shorthand defaultEnvironment, presets, and model cross-checks', () => {
+  const info = inspectScultaGlbBuffer(buildSculta050FixtureGlb(), 'sculta050.glb');
+  const good = validateRecipe(
+    {
+      model: '/sculta050.glb',
+      resolution: '1k',
+      environment: 'studio',
+      defaultEnvironment: 'studio',
+      lights: [
+        { type: 'point', position: [1, 2, 3], color: [1, 0.9, 0.8], intensity: 10, distance: 8, decay: 2, enabled: true },
+        { type: 'spot', position: [0, 4, 2], target: [0, 0, 0], angleDeg: 45, penumbra: 0.4, radius: 0.2 },
+        { type: 'rect', position: [0, 3, 4], target: [0, 1, 0], width: 2, height: 1, visibleToCameraRays: false },
+      ],
+      materials: {
+        painted_wall: {
+          preset: 'plaster',
+          tint: [0.95, 0.92, 0.88],
+          emissive: [0.05, 0.04, 0.02],
+          emissiveIntensity: 0.5,
+          roughness: 0.85,
+          metalness: 0.0,
+          normalScale: 0.8,
+          tileSizeMeters: 2.0,
+          uvRotateDeg: 15,
+          vertexColors: false,
+          ior: 1.5,
+          thickness: 0.05,
+        },
+        typo_mat: 'brass',
+      },
+    },
+    { glbInspection: info },
+  );
+  assert.equal(good.valid, true);
+  assert.equal(good.unmatchedInModel.length, 1); // tinted_glass
+  assert.deepEqual(good.unusedInRecipe, ['typo_mat']);
+  assert.equal(good.unassignedParts.length, 1);
 
-  const tmpCache = await fsp.mkdtemp(path.join(os.tmpdir(), 'lookdev-ph-test-'));
-  const origFetch = globalThis.fetch;
+  // Shorthand environment with mismatched defaultEnvironment must fail validation
+  const badShorthandEnv = validateRecipe({
+    model: '/sculta050.glb',
+    environment: 'studio',
+    defaultEnvironment: 'bogus',
+  });
+  assert.equal(badShorthandEnv.valid, false);
+  assert.ok(badShorthandEnv.errors.some((e) => e.message.includes('defaultEnvironment')));
+
+  // Traversal model path escaping workspaceRoot must fail with ERR_PATH_OUTSIDE_ROOT
+  const escapeModel = validateRecipe(
+    { model: '../../../outside.glb' },
+    { workspaceRoot: PKG_ROOT },
+  );
+  assert.equal(escapeModel.valid, false);
+  assert.equal(escapeModel.errors[0].code, ERROR_CODES.PATH_OUTSIDE_ROOT);
+
+  const bad = validateRecipe({
+    model: '/sculta050.glb',
+    resolution: '8k',
+    environment: 'bogus_env',
+    lights: [
+      { type: 'spot', decay: 'bad', angleDeg: -10, penumbra: 2, enabled: 'yes' },
+      { type: 'rect', width: 0, height: -2 },
+    ],
+    materials: {
+      painted_wall: { preset: 'unknown_preset' },
+      bad_fields: {
+        tint: 'red',
+        emissive: [1, 0],
+        roughness: 5,
+        metalness: -0.2,
+        emissiveIntensity: -1,
+        normalScale: -0.5,
+        tileSizeMeters: 0,
+        ior: 0.5,
+        thickness: -0.1,
+        vertexColors: 'yes',
+      },
+    },
+  });
+  assert.equal(bad.valid, false);
+  assert.ok(bad.errors.some((e) => e.message.includes('resolution')));
+  assert.ok(bad.errors.some((e) => e.code === ERROR_CODES.UNKNOWN_PRESET));
+  assert.ok(bad.errors.some((e) => e.message.includes('decay')));
+  assert.ok(bad.errors.some((e) => e.message.includes('angleDeg')));
+  assert.ok(bad.errors.some((e) => e.message.includes('penumbra')));
+  assert.ok(bad.errors.some((e) => e.message.includes('width')));
+  for (const field of ['tint', 'emissive', 'roughness', 'metalness', 'emissiveIntensity', 'normalScale', 'tileSizeMeters', 'ior', 'thickness', 'vertexColors']) {
+    assert.ok(
+      bad.errors.some((e) => e.code === ERROR_CODES.INVALID_RECIPE && e.message.includes('bad_fields') && e.message.includes(field)),
+      `Expected ERR_INVALID_RECIPE mentioning bad_fields.${field}`,
+    );
+  }
+});
+
+test('7. Single unified cache rule: OIDN & Poly Haven strict offline verification with 0 network calls', async () => {
+  assert.equal(DEFAULT_RESOLUTION, '1k');
+  assert.equal(getEffectiveResolution({}, undefined), '1k');
+  assert.equal(getEffectiveResolution({ resolution: '2k' }, undefined), '2k');
+  assert.equal(getEffectiveResolution({ resolution: '2k' }, '1k'), '1k');
+  assert.equal(getOidnWeightUrl(), `/sculta-lookdev/cache/oidn/${OIDN_WEIGHT_FILE}`);
+  assert.equal(
+    getPolyhavenAssetUrl('textures', 'painted_plaster_wall', '1k', 'diffuse.jpg'),
+    '/sculta-lookdev/cache/polyhaven/textures/painted_plaster_wall/1k/diffuse.jpg',
+  );
+
+  const tmpPkg = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-cache-'));
   let fetchCalls = 0;
-  globalThis.fetch = async () => {
+  const mockFetch = async () => {
     fetchCalls++;
-    throw new Error('Unexpected network call in cache test');
+    throw new Error('Network must never be called in offline mode');
   };
 
   try {
-    // Stage legacy texture & HDRI manifests WITHOUT sha256
-    const texDir = path.join(tmpCache, 'textures', 'demo_wall');
-    const hdrDir = path.join(tmpCache, 'hdris', 'demo_sky');
+    // 7a. OIDN missing -> ERR_CACHE_MISSING, 0 fetches
+    await assert.rejects(
+      () => ensureOidnWeights(tmpPkg, { offline: true, fetchImpl: mockFetch }),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.CACHE_MISSING,
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 7b. OIDN truncated (50 KB) -> ERR_CACHE_CORRUPT, 0 fetches
+    const oidnPath = getOidnWeightPath(tmpPkg);
+    await fsp.mkdir(path.dirname(oidnPath), { recursive: true });
+    await fsp.writeFile(oidnPath, Buffer.alloc(50_000, 0xaa));
+    await assert.rejects(
+      () => ensureOidnWeights(tmpPkg, { offline: true, fetchImpl: mockFetch }),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.CACHE_CORRUPT,
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 7c. OIDN wrong SHA-256 (150 KB) -> ERR_CACHE_CORRUPT, 0 fetches
+    await fsp.writeFile(oidnPath, Buffer.alloc(150_000, 0xbb));
+    await assert.rejects(
+      () => ensureOidnWeights(tmpPkg, { offline: true, fetchImpl: mockFetch }),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.CACHE_CORRUPT,
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 7d. Poly Haven valid cached 1k texture + HDRI -> PASS offline & returns unified cache URLs
+    const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+    const fakeHdr = Buffer.concat([Buffer.from('#?RADIANCE\n\n', 'ascii'), Buffer.alloc(64, 0x22)]);
+    assert.equal(verifyMagicBytes(fakeJpg, '.jpg'), true);
+    assert.equal(verifyMagicBytes(fakeHdr, '.hdr'), true);
+    assert.equal(verifyMagicBytes(Buffer.from('<html>404</html>'), '.jpg'), false);
+
+    const texDir = getPolyhavenAssetDir(tmpPkg, 'textures', 'demo_wall', '1k');
     await fsp.mkdir(texDir, { recursive: true });
+    await fsp.writeFile(path.join(texDir, 'diffuse.jpg'), fakeJpg);
+    await fsp.writeFile(
+      path.join(texDir, 'manifest.json'),
+      JSON.stringify({
+        id: 'demo_wall',
+        resolution: '1k',
+        files: { diffuse: 'diffuse.jpg' },
+        sha256: { diffuse: sha256Hex(fakeJpg) },
+      }),
+    );
+
+    const hdrDir = getPolyhavenAssetDir(tmpPkg, 'hdris', 'demo_sky', '1k');
     await fsp.mkdir(hdrDir, { recursive: true });
-    await fsp.writeFile(path.join(texDir, 'diffuse.jpg'), jpgBuf);
-    await fsp.writeFile(path.join(texDir, 'manifest.json'), JSON.stringify({ id: 'demo_wall', resolution: '1k', files: { diffuse: 'diffuse.jpg' } }));
-    await fsp.writeFile(path.join(hdrDir, 'demo_sky_1k.hdr'), hdrBuf);
-    await fsp.writeFile(path.join(hdrDir, 'manifest.json'), JSON.stringify({ id: 'demo_sky', resolution: '1k', file: 'demo_sky_1k.hdr' }));
+    await fsp.writeFile(path.join(hdrDir, 'demo_sky_1k.hdr'), fakeHdr);
+    await fsp.writeFile(
+      path.join(hdrDir, 'manifest.json'),
+      JSON.stringify({
+        id: 'demo_sky',
+        resolution: '1k',
+        file: 'demo_sky_1k.hdr',
+        sha256: sha256Hex(fakeHdr),
+      }),
+    );
 
-    // Strict offline rejects legacy unhashed manifests without network calls
-    await assert.rejects(() => fetchTextureAsset('demo_wall', tmpCache, '1k', { offline: true }), /missing sha256/i);
-    await assert.rejects(() => fetchHdriAsset('demo_sky', tmpCache, '1k', { offline: true }), /missing sha256/i);
+    const recipe = {
+      materials: { wall: { polyhaven: 'demo_wall' } },
+      environments: { day: { polyhaven: 'demo_sky' } },
+    };
+
+    const resolved = await resolveRecipeAssets(tmpPkg, recipe, '1k', { offline: true, fetchImpl: mockFetch });
+    assert.equal(resolved.textures.demo_wall.urls.diffuse, '/sculta-lookdev/cache/polyhaven/textures/demo_wall/1k/diffuse.jpg');
+    assert.equal(resolved.hdris.demo_sky.url, '/sculta-lookdev/cache/polyhaven/hdris/demo_sky/1k/demo_sky_1k.hdr');
     assert.equal(fetchCalls, 0);
 
-    // Online verification backfills sha256 locally without downloading
-    const texMeta = await fetchTextureAsset('demo_wall', tmpCache, '1k', { offline: false });
-    const hdrMeta = await fetchHdriAsset('demo_sky', tmpCache, '1k', { offline: false });
-    assert.equal(texMeta.sha256.diffuse, sha256Hex(jpgBuf));
-    assert.equal(hdrMeta.sha256, sha256Hex(hdrBuf));
+    // 7e. Legacy manifest without sha256 rejected strictly in offline mode
+    await fsp.writeFile(
+      path.join(texDir, 'manifest.json'),
+      JSON.stringify({ id: 'demo_wall', resolution: '1k', files: { diffuse: 'diffuse.jpg' } }),
+    );
+    await assert.rejects(
+      () => resolveRecipeAssets(tmpPkg, recipe, '1k', { offline: true, fetchImpl: mockFetch }),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.CACHE_CORRUPT,
+    );
     assert.equal(fetchCalls, 0);
 
-    // Now strict offline passes
-    const texOff = await fetchTextureAsset('demo_wall', tmpCache, '1k', { offline: true });
-    const hdrOff = await fetchHdriAsset('demo_sky', tmpCache, '1k', { offline: true });
-    assert.equal(texOff.id, 'demo_wall');
-    assert.equal(hdrOff.id, 'demo_sky');
+    // 7f. Poly Haven fallback order prefers 2k over 1k when 4k is unavailable, and emits WARN_RESOLUTION_FALLBACK
+    assert.deepEqual(buildResolutionOrder('4k'), ['4k', '2k', '1k']);
+    assert.deepEqual(buildResolutionOrder('2k'), ['2k', '1k']);
+    assert.deepEqual(buildResolutionOrder('1k'), ['1k', '2k']);
 
-    // Tampering cached bytes fails offline SHA-256 verification
-    const tampered = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x99)]);
-    await fsp.writeFile(path.join(texDir, 'diffuse.jpg'), tampered);
-    await assert.rejects(() => fetchTextureAsset('demo_wall', tmpCache, '1k', { offline: true }), /SHA-256 mismatch/i);
-    assert.equal(fetchCalls, 0);
+    const mockFallbackFetch = async (url) => {
+      if (url.endsWith('/files/demo_no4k')) {
+        return {
+          ok: true,
+          json: async () => ({
+            Diffuse: {
+              '1k': { jpg: { url: 'https://example.test/diff_1k.jpg' } },
+              '2k': { jpg: { url: 'https://example.test/diff_2k.jpg' } },
+            },
+          }),
+        };
+      }
+      if (url === 'https://example.test/diff_2k.jpg') {
+        return { ok: true, arrayBuffer: async () => fakeJpg };
+      }
+      throw new Error(`Unexpected URL fetched: ${url}`);
+    };
+    const fbResolved = await resolveRecipeAssets(
+      tmpPkg,
+      { materials: { wall: { polyhaven: 'demo_no4k' } }, environments: {} },
+      '4k',
+      { offline: false, fetchImpl: mockFallbackFetch },
+    );
+    assert.equal(fbResolved.textures.demo_no4k.sourceResolution, '2k', '4k fallback must pick 2k before 1k');
+    assert.equal(fbResolved.textures.demo_no4k.downgraded, true);
+    assert.ok(
+      fbResolved.warnings.some((w) => w.code === WARNING_CODES.RESOLUTION_FALLBACK),
+      'Resolution downgrade must emit WARN_RESOLUTION_FALLBACK',
+    );
   } finally {
-    globalThis.fetch = origFetch;
-    await fsp.rm(tmpCache, { recursive: true, force: true });
+    await fsp.rm(tmpPkg, { recursive: true, force: true });
   }
 });
 
-test('fetchOidnWeights never calls network offline on missing, 50 KB truncated, or tampered caches', async () => {
-  assert.match(WEIGHT_SOURCES.balanced.sha256, /^[a-f0-9]{64}$/);
-  assert.match(WEIGHT_SOURCES.small.sha256, /^[a-f0-9]{64}$/);
-
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lookdev-oidn-test-'));
-  const origFetch = globalThis.fetch;
-  let fetchCalls = 0;
-  globalThis.fetch = async () => {
-    fetchCalls++;
-    throw new Error('Network must not be called in offline mode');
+test('8. Metric Box UV projection modes (auto, box, keep)', () => {
+  const makeBoxMesh = (withUV) => {
+    const geom = new THREE.BoxGeometry(2, 2, 2);
+    if (!withUV) geom.deleteAttribute('uv');
+    return new THREE.Mesh(geom, new THREE.MeshStandardMaterial());
   };
 
+  const mAutoWithUv = makeBoxMesh(true);
+  const origU0 = mAutoWithUv.geometry.attributes.uv.getX(0);
+  const r1 = applyMetricBoxUVs(THREE, mAutoWithUv, 2.0, 0, 'auto');
+  assert.equal(r1.modeApplied, 'kept');
+  assert.equal(mAutoWithUv.geometry.attributes.uv.getX(0), origU0);
+
+  const mAutoNoUv = makeBoxMesh(false);
+  const r2 = applyMetricBoxUVs(THREE, mAutoNoUv, 2.0, 0, 'auto');
+  assert.equal(r2.modeApplied, 'box');
+  assert.ok(mAutoNoUv.geometry.attributes.uv.count > 0);
+
+  const mForceBox = makeBoxMesh(true);
+  const r3 = applyMetricBoxUVs(THREE, mForceBox, 2.0, 0, 'box');
+  assert.equal(r3.modeApplied, 'box');
+
+  const mKeepNoUv = makeBoxMesh(false);
+  const r4 = applyMetricBoxUVs(THREE, mKeepNoUv, 2.0, 0, 'keep');
+  assert.equal(r4.modeApplied, 'skipped');
+  assert.equal(mKeepNoUv.geometry.attributes.uv, undefined);
+});
+
+test('9. Workspace path confinement & local studio /__session HTTP server', async () => {
+  assert.equal(isInsideDir(PKG_ROOT, path.join(PKG_ROOT, 'dist', 'nobita.glb')), true);
+  assert.equal(isInsideDir(PKG_ROOT, path.resolve(PKG_ROOT, '..')), false);
+  assert.throws(
+    () => toWorkspaceUrlPath(PKG_ROOT, path.resolve(PKG_ROOT, '..', 'outside.glb')),
+    (err) => err instanceof LookdevError && err.code === ERROR_CODES.PATH_OUTSIDE_ROOT,
+  );
+  if (process.platform === 'win32') {
+    assert.throws(
+      () => toWorkspaceUrlPath('C:\\workspace', 'D:\\other\\model.glb'),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.PATH_OUTSIDE_ROOT,
+    );
+  }
+
+  const fakeSession = { recipe: { name: 'test-session' }, resolvedAssets: { textures: {}, hdris: {} }, oidnUrl: '/sculta-lookdev/cache/oidn/rt_hdr_alb_nrm.tza' };
+  const srv = createStudioServer({
+    workspaceRoot: PKG_ROOT,
+    getSession: (id) => (id === 'ok1' ? fakeSession : null),
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
   try {
-    // 1) Missing file offline -> rejects, 0 network calls
-    await assert.rejects(() => fetchOidnWeights(tmpDir, 'balanced', { offline: true }), /Offline mode/i);
-    assert.equal(fetchCalls, 0);
+    const rOk = await fetch(`http://127.0.0.1:${port}/__session?id=ok1`);
+    assert.equal(rOk.status, 200);
+    assert.deepEqual(await rOk.json(), fakeSession);
 
-    // 2) Truncated 50 KB file offline -> rejects, 0 network calls (regression test for <=100KB bypass)
-    const fakeDir = path.join(tmpDir, 'oidn');
-    await fsp.mkdir(fakeDir, { recursive: true });
-    await fsp.writeFile(path.join(fakeDir, WEIGHT_SOURCES.balanced.file), Buffer.alloc(50_000, 0x42));
-    await assert.rejects(() => fetchOidnWeights(tmpDir, 'balanced', { offline: true }), /truncated/i);
-    assert.equal(fetchCalls, 0);
+    const r404 = await fetch(`http://127.0.0.1:${port}/__session?id=nope`);
+    assert.equal(r404.status, 404);
 
-    // 3) Full-size 150 KB wrong-hash file offline -> rejects SHA-256 mismatch, 0 network calls
-    await fsp.writeFile(path.join(fakeDir, WEIGHT_SOURCES.balanced.file), Buffer.alloc(150_000, 0x42));
-    await assert.rejects(() => fetchOidnWeights(tmpDir, 'balanced', { offline: true }), /SHA-256 mismatch/i);
-    assert.equal(fetchCalls, 0);
+    const rStudio = await fetch(`http://127.0.0.1:${port}/sculta-lookdev/studio/index.html`);
+    assert.equal(rStudio.status, 200);
+
+    // All 4 allowlisted browser dependencies resolve cleanly (supports hoisted npm install layouts)
+    for (const depUrl of [
+      '/sculta-lookdev/node_modules/three/build/three.webgpu.js',
+      '/sculta-lookdev/node_modules/three-mesh-bvh/src/index.js',
+      '/sculta-lookdev/node_modules/three-gpu-pathtracer/src/index.js',
+      '/sculta-lookdev/node_modules/oidn-webgpu/dist/oidn.js',
+    ]) {
+      const rDep = await fetch(`http://127.0.0.1:${port}${depUrl}`);
+      assert.equal(rDep.status, 200, `Expected HTTP 200 for ${depUrl}`);
+    }
+
+    // Non-allowlisted node_modules package must be blocked
+    const rBlockedDep = await fetch(`http://127.0.0.1:${port}/sculta-lookdev/node_modules/unlisted-pkg/index.js`);
+    assert.equal(rBlockedDep.status, 403);
+
+    // Raw HTTP path traversal (../ and %2e%2e) must return 403
+    const rawStatus = (rawPath) => new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(`GET ${rawPath} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+      });
+      let data = '';
+      sock.on('data', (d) => { data += d.toString('utf8'); });
+      sock.on('end', () => resolve(data.split('\r\n')[0]));
+      sock.on('error', reject);
+    });
+    assert.ok((await rawStatus('/../../package.json')).includes(' 403 '));
+    assert.ok((await rawStatus('/%2e%2e/%2e%2e/package.json')).includes(' 403 '));
+    assert.ok((await rawStatus('/sculta-lookdev/../../package.json')).includes(' 403 '));
   } finally {
-    globalThis.fetch = origFetch;
+    srv.close();
+  }
+});
+
+test('10. CLI unified --json contract across presets, inspect, init, validate, and error paths', async () => {
+  const runCli = async (args) => {
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, ...args], { cwd: PKG_ROOT });
+      return { code: 0, json: JSON.parse(stdout) };
+    } catch (err) {
+      return { code: err.code || 1, json: JSON.parse(err.stdout) };
+    }
+  };
+
+  const presetsRes = await runCli(['presets', '--json']);
+  assert.equal(presetsRes.code, 0);
+  assert.equal(presetsRes.json.ok, true);
+  assert.equal(presetsRes.json.command, 'presets');
+  assert.ok(presetsRes.json.data.materials.length >= 15);
+  assert.equal(presetsRes.json.data.environments.length, Object.keys(ENVIRONMENT_PRESETS).length);
+
+  const inspectRes = await runCli(['inspect', 'dist/stage.glb', '--json']);
+  assert.equal(inspectRes.code, 0);
+  assert.equal(inspectRes.json.ok, true);
+  assert.equal(inspectRes.json.command, 'inspect');
+  assert.ok(inspectRes.json.data.materials.length >= 5);
+
+  const tmpRecipe = path.join(os.tmpdir(), `sculta-lookdev-init-${Date.now()}.json`);
+  try {
+    const initRes = await runCli([
+      'init', 'dist/stage.glb',
+      '--out', tmpRecipe,
+      '--mat', 'gear=brushed_steel',
+      '--json',
+    ]);
+    assert.equal(initRes.code, 0);
+    assert.equal(initRes.json.ok, true);
+    assert.equal(initRes.json.data.resolution, '1k');
+    assert.deepEqual(initRes.json.data.boundMaterials, ['gear']);
+
+    const valRes = await runCli(['validate', tmpRecipe, '--root', PKG_ROOT, '--json']);
+    assert.equal(valRes.code, 0);
+    assert.equal(valRes.json.ok, true);
+    assert.equal(valRes.json.data.valid, true);
+  } finally {
+    fs.rmSync(tmpRecipe, { force: true });
+  }
+
+  const nobitaVal = await runCli(['validate', 'recipes/nobita.lookdev.json', '--json']);
+  assert.equal(nobitaVal.code, 0);
+  assert.equal(nobitaVal.json.ok, true);
+  assert.equal(nobitaVal.json.data.resolution, '1k');
+
+  const notFoundRes = await runCli(['inspect', 'dist/does_not_exist.glb', '--json']);
+  assert.notEqual(notFoundRes.code, 0);
+  assert.equal(notFoundRes.json.ok, false);
+  assert.equal(notFoundRes.json.error.code, ERROR_CODES.FILE_NOT_FOUND);
+  assert.ok(notFoundRes.json.error.hint);
+
+  const badPresetRes = await runCli(['init', 'dist/stage.glb', '--mat', 'gear=nonexistent_preset', '--json']);
+  assert.notEqual(badPresetRes.code, 0);
+  assert.equal(badPresetRes.json.ok, false);
+  assert.equal(badPresetRes.json.error.code, ERROR_CODES.UNKNOWN_PRESET);
+  assert.ok(badPresetRes.json.error.hint);
+
+  // init --res 8k must fail with ERR_INVALID_ARGS and NOT create output file
+  const badResOut = path.join(os.tmpdir(), `sculta-lookdev-badres-${Date.now()}.json`);
+  const badResCli = await runCli(['init', 'dist/stage.glb', '--res', '8k', '--out', badResOut, '--json']);
+  assert.notEqual(badResCli.code, 0);
+  assert.equal(badResCli.json.ok, false);
+  assert.equal(badResCli.json.error.code, ERROR_CODES.INVALID_ARGS);
+  assert.equal(fs.existsSync(badResOut), false, 'init --res 8k must not write a file');
+
+  // init --source bogus must fail with ERR_INVALID_ARGS
+  const badSrcCli = await runCli(['init', 'dist/stage.glb', '--source', 'bogus', '--json']);
+  assert.notEqual(badSrcCli.code, 0);
+  assert.equal(badSrcCli.json.ok, false);
+  assert.equal(badSrcCli.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+  // validate on recipe with invalid material tint must fail with ERR_INVALID_RECIPE
+  const badMatRecipe = path.join(os.tmpdir(), `sculta-lookdev-badmat-${Date.now()}.json`);
+  try {
+    await fsp.writeFile(
+      badMatRecipe,
+      JSON.stringify({ model: '/dist/stage.glb', materials: { gear: { tint: 'red' } } }),
+      'utf8',
+    );
+    const badMatVal = await runCli(['validate', badMatRecipe, '--root', PKG_ROOT, '--json']);
+    assert.notEqual(badMatVal.code, 0);
+    assert.equal(badMatVal.json.ok, false);
+    assert.equal(badMatVal.json.error.code, ERROR_CODES.INVALID_RECIPE);
+  } finally {
+    fs.rmSync(badMatRecipe, { force: true });
+  }
+});
+
+test('12. FIX-1..FIX-4 contracts: merged --mat coverage, mutually exclusive environment(s), ERR_ASSET_FETCH, strict flags & material field whitelist', async () => {
+  // 12a. Drift guard: every `spec.<field>` read in lib/engine/studio-engine.mjs must be in VALID_MATERIAL_FIELDS
+  const engineSrc = await fsp.readFile(path.join(PKG_ROOT, 'lib', 'engine', 'studio-engine.mjs'), 'utf8');
+  const engineSpecFields = new Set([...engineSrc.matchAll(/spec\??\.([A-Za-z0-9_]+)/g)].map((m) => m[1]));
+  const allowedFieldSet = new Set(VALID_MATERIAL_FIELDS);
+  for (const field of engineSpecFields) {
+    assert.ok(
+      allowedFieldSet.has(field),
+      `lib/engine/studio-engine.mjs reads spec.${field}, which is missing from VALID_MATERIAL_FIELDS`,
+    );
+  }
+
+  // 12b. FIX-1: recipe + CLI --mat covering all 5 model materials must NOT emit stale WARN_UNMATCHED_MATERIAL
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-fix1234-'));
+  try {
+    const partialRecipePath = path.join(tmpDir, 'partial.json');
+    await fsp.writeFile(
+      partialRecipePath,
+      JSON.stringify({
+        model: '/dist/showcase050.glb',
+        environment: 'studio',
+        materials: { pedestal: { preset: 'stone' } },
+      }),
+      'utf8',
+    );
+
+    const sessAllCovered = await prepareSession({
+      inputPath: partialRecipePath,
+      root: PKG_ROOT,
+      matFlag: 'gear_body=brushed_steel,glass_dome=glass,accent_ring=brass,gradient_orb=ceramic',
+      denoise: false,
+    });
+    assert.equal(
+      sessAllCovered.warnings.some((w) => w.code === WARNING_CODES.UNMATCHED_MATERIAL),
+      false,
+      `Expected 0 WARN_UNMATCHED_MATERIAL when recipe + --mat cover all model materials, got: ${JSON.stringify(sessAllCovered.warnings)}`,
+    );
+    assert.ok(
+      sessAllCovered.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART && w.message.includes('bare_pin')),
+      'Bare unassigned part bare_pin must still emit WARN_UNASSIGNED_PART',
+    );
+
+    // Partial coverage emits exactly ONE WARN_UNMATCHED_MATERIAL covering only the remaining uncovered materials
+    const sessPartial = await prepareSession({
+      inputPath: partialRecipePath,
+      root: PKG_ROOT,
+      matFlag: 'gear_body=brushed_steel',
+      denoise: false,
+    });
+    const unmatchedWarns = sessPartial.warnings.filter((w) => w.code === WARNING_CODES.UNMATCHED_MATERIAL);
+    assert.equal(unmatchedWarns.length, 1);
+    assert.ok(!unmatchedWarns[0].message.includes('gear_body'), 'CLI-covered gear_body must not appear in WARN_UNMATCHED_MATERIAL');
+    assert.ok(unmatchedWarns[0].message.includes('glass_dome'), 'Uncovered glass_dome must appear in WARN_UNMATCHED_MATERIAL');
+
+    // Recipe path + typo in CLI --mat must emit WARN_UNUSED_RECIPE_MATERIAL
+    const sessTypoCli = await prepareSession({
+      inputPath: partialRecipePath,
+      root: PKG_ROOT,
+      matFlag: 'ghost_material=stone',
+      denoise: false,
+    });
+    assert.ok(
+      sessTypoCli.warnings.some((w) => w.code === WARNING_CODES.UNUSED_RECIPE_MATERIAL && w.message.includes('ghost_material')),
+      'Recipe path must warn when CLI --mat references nonexistent material',
+    );
+
+    // 12c. FIX-2: mutually exclusive `environment` + `environments` must fail validation and session build
+    const conflictRecipe = {
+      model: '/dist/showcase050.glb',
+      environment: 'daylight',
+      environments: { b: { preset: 'golden' } },
+    };
+    const conflictVal = validateRecipe(conflictRecipe, { workspaceRoot: PKG_ROOT });
+    assert.equal(conflictVal.valid, false);
+    assert.equal(conflictVal.errors[0].code, ERROR_CODES.INVALID_RECIPE);
+    assert.ok(conflictVal.errors[0].message.includes('environment') && conflictVal.errors[0].message.includes('environments'));
+
+    const showcaseInfo = await inspectScultaGlbFile(path.join(PKG_ROOT, 'dist', 'showcase050.glb'));
+    assert.throws(
+      () => buildSessionRecipe({ rawRecipe: conflictRecipe, inspection: showcaseInfo, modelUrl: '/dist/showcase050.glb' }),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.INVALID_RECIPE,
+    );
+
+    // 12d. FIX-3: Poly Haven HTTP 404 / network error throws ERR_ASSET_FETCH (never ERR_RENDER_FAILED)
+    const mock404Fetch = async () => ({ ok: false, status: 404 });
+    await assert.rejects(
+      () => resolveRecipeAssets(
+        tmpDir,
+        { materials: { wall: { polyhaven: 'nonexistent_asset_zz' } }, environments: {} },
+        '1k',
+        { offline: false, fetchImpl: mock404Fetch },
+      ),
+      (err) =>
+        err instanceof LookdevError &&
+        err.code === ERROR_CODES.ASSET_FETCH_FAILED &&
+        err.message.includes('404') &&
+        err.message.includes('nonexistent_asset_zz'),
+    );
+
+    const mockNetFail = async () => { throw new Error('ECONNRESET'); };
+    await assert.rejects(
+      () => resolveRecipeAssets(
+        tmpDir,
+        { materials: { wall: { polyhaven: 'painted_plaster_wall' } }, environments: {} },
+        '1k',
+        { offline: false, fetchImpl: mockNetFail },
+      ),
+      (err) => err instanceof LookdevError && err.code === ERROR_CODES.ASSET_FETCH_FAILED && err.message.includes('ECONNRESET'),
+    );
+
+    // 12e. FIX-4: Unknown material fields rejected by validateRecipe
+    const typoMatVal = validateRecipe({
+      model: '/dist/showcase050.glb',
+      materials: { pedestal: { preset: 'stone', roughnes: 0.2, bogus: true } },
+    });
+    assert.equal(typoMatVal.valid, false);
+    assert.ok(typoMatVal.errors.some((e) => e.code === ERROR_CODES.INVALID_RECIPE && e.message.includes('pedestal') && e.message.includes('roughnes')));
+    assert.ok(typoMatVal.errors.some((e) => e.code === ERROR_CODES.INVALID_RECIPE && e.message.includes('pedestal') && e.message.includes('bogus')));
+
+    // 12f. FIX-4: Unknown CLI flags rejected with ERR_INVALID_ARGS (both --jsno and --qualiyt --json)
+    const runRawCli = async (args) => {
+      try {
+        const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, ...args], { cwd: PKG_ROOT });
+        return { code: 0, stdout, stderr };
+      } catch (err) {
+        return { code: err.code || 1, stdout: err.stdout || '', stderr: err.stderr || '' };
+      }
+    };
+    const badFlagPlain = await runRawCli(['inspect', 'dist/showcase050.glb', '--jsno']);
+    assert.notEqual(badFlagPlain.code, 0);
+    assert.ok(badFlagPlain.stderr.includes('ERR_INVALID_ARGS') && badFlagPlain.stderr.includes('--jsno'));
+
+    const badFlagJson = await runRawCli(['render', 'dist/showcase050.glb', '--qualiyt', 'fast', '--json']);
+    assert.notEqual(badFlagJson.code, 0);
+    const parsedBadFlag = JSON.parse(badFlagJson.stdout);
+    assert.equal(parsedBadFlag.ok, false);
+    assert.equal(parsedBadFlag.error.code, ERROR_CODES.INVALID_ARGS);
+    assert.ok(parsedBadFlag.error.message.includes('--qualiyt'));
+  } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('workspace URL path resolution rejects out-of-root and cross-drive Windows paths', () => {
-  const root = path.resolve(PKG_ROOT);
-  assert.equal(toWorkspaceUrlPath(root, path.join(root, 'dist', 'nobita.glb')), '/dist/nobita.glb');
-  assert.equal(isInsideDir(root, path.join(root, 'dist', 'nobita.glb')), true);
-  assert.equal(isInsideDir(root, path.resolve(root, '..', 'outside.glb')), false);
-  assert.throws(() => toWorkspaceUrlPath(root, path.resolve(root, '..', 'outside.glb')), /outside workspace root/i);
-
-  if (process.platform === 'win32') {
-    const otherDrive = root[0].toUpperCase() === 'C' ? 'Z:\\other\\model.glb' : 'C:\\other\\model.glb';
-    assert.equal(isInsideDir(root, otherDrive), false);
-    assert.throws(() => toWorkspaceUrlPath(root, otherDrive), /outside workspace root|different drive/i);
-  }
-
-  assert.equal(getAssetCacheDir(root, undefined), path.join(root, 'cache'));
-  assert.equal(getAssetCacheDir(root, '2k'), path.join(root, 'cache'));
-  assert.equal(getAssetCacheDir(root, '1k'), path.join(root, 'cache-1k'));
-  assert.equal(DEFAULT_BUILD_RESOLUTION, '1k');
-  assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, undefined), '1k');
-  assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, '2k'), '2k');
-  assert.equal(getAssetCacheUrl('1k'), '/sculta-lookdev/cache-1k');
-  assert.equal(getOidnBaseUrl(), '/sculta-lookdev/cache');
-  assert.deepEqual(resolveOidnWeightSpec('small'), { profile: 'small', file: WEIGHT_SOURCES.small.file, isKnown: true });
-  assert.deepEqual(resolveOidnWeightSpec(WEIGHT_SOURCES.small.file), { profile: 'small', file: WEIGHT_SOURCES.small.file, isKnown: true });
-  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: 'small' } }), 'small');
-  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.small.file } }), 'small');
-  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.balanced.file } }), 'balanced');
-  assert.throws(() => getOidnProfileForRecipe({ render: { oidnWeights: 'bogus.tza' } }), /Unsupported render\.oidnWeights/);
-});
-
-test('serve --res 1k separates texture cacheBase from oidnBase so OIDN weights never 404', async () => {
-  const { server, studioUrl, resolution } = await runServe({
-    recipePath: path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json'),
-    port: 0,
-    resolution: '1k',
+test('11. Unconditional WARN_UNASSIGNED_PART contract & serve --json startup output', async () => {
+  // Direct GLB prepareSession emits WARN_UNASSIGNED_PART even WITHOUT --mat
+  const sessBare = await prepareSession({
+    inputPath: path.join(PKG_ROOT, 'dist', 'showcase050.glb'),
+    denoise: false,
   });
-  try {
-    assert.equal(resolution, '1k');
-    const parsed = new URL(studioUrl, 'http://127.0.0.1');
-    assert.equal(parsed.searchParams.get('cacheBase'), '/sculta-lookdev/cache-1k');
-    assert.equal(parsed.searchParams.get('oidnBase'), '/sculta-lookdev/cache');
+  assert.ok(
+    sessBare.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART && w.message.includes('bare_pin')),
+    `Expected WARN_UNASSIGNED_PART for bare_pin without --mat, got: ${JSON.stringify(sessBare.warnings)}`,
+  );
 
-    const { port } = server.address();
-    const studioRes = await fetch(`http://127.0.0.1:${port}/sculta-lookdev/studio/index.html`);
-    assert.equal(studioRes.status, 200);
-    const oidnPath = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file);
-    if (fs.existsSync(oidnPath)) {
-      const r = await fetch(`http://127.0.0.1:${port}${parsed.searchParams.get('oidnBase')}/oidn/${WEIGHT_SOURCES.balanced.file}`);
-      assert.equal(r.status, 200);
-    }
-  } finally {
-    server.close();
-  }
-});
+  // Direct GLB with typo --mat emits BOTH WARN_UNASSIGNED_PART and WARN_UNUSED_RECIPE_MATERIAL
+  const sessTypo = await prepareSession({
+    inputPath: path.join(PKG_ROOT, 'dist', 'showcase050.glb'),
+    matFlag: 'nope=stone',
+    denoise: false,
+  });
+  assert.ok(sessTypo.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART));
+  assert.ok(sessTypo.warnings.some((w) => w.code === WARNING_CODES.UNUSED_RECIPE_MATERIAL));
 
-test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-end', async () => {
-  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'lookdev-build-test-'));
-  try {
-    // Stage a self-contained Poly Haven 1K recipe + verified cache-1k
-    const distDir = path.join(tmpRoot, 'dist');
-    const cache1k = path.join(tmpRoot, 'cache-1k');
-    const texDir = path.join(cache1k, 'textures', 'demo_wall');
-    const hdrDir = path.join(cache1k, 'hdris', 'demo_sky');
-    await fsp.mkdir(distDir, { recursive: true });
-    await fsp.mkdir(texDir, { recursive: true });
-    await fsp.mkdir(hdrDir, { recursive: true });
-
-    const jpgBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x22)]);
-    const hdrBuf = Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n' + 'B'.repeat(32));
-    await fsp.writeFile(path.join(texDir, 'diffuse.jpg'), jpgBuf);
-    await fsp.writeFile(
-      path.join(texDir, 'manifest.json'),
-      JSON.stringify({ id: 'demo_wall', resolution: '1k', files: { diffuse: 'diffuse.jpg' }, sha256: { diffuse: sha256Hex(jpgBuf) } }),
-    );
-    await fsp.writeFile(path.join(hdrDir, 'demo_sky_1k.hdr'), hdrBuf);
-    await fsp.writeFile(
-      path.join(hdrDir, 'manifest.json'),
-      JSON.stringify({ id: 'demo_sky', resolution: '1k', file: 'demo_sky_1k.hdr', sha256: sha256Hex(hdrBuf) }),
-    );
-
-    const glbPath = path.join(distDir, 'fixture.glb');
-    await fsp.writeFile(glbPath, buildFixtureGlb({ materials: ['wall_stucco'] }));
-    const phRecipe = {
-      name: 'PolyHaven Offline Fixture',
-      model: '/dist/fixture.glb',
-      defaultTextureResolution: '1k',
-      defaultHdriResolution: '1k',
-      defaultEnvironment: 'afternoon',
-      defaultCamera: 'hero',
-      environments: { afternoon: { label: 'Day', polyhaven: 'demo_sky', resolution: '1k' } },
-      cameras: { hero: { position: [5, 3, 5], target: [0, 1, 0] } },
-      materials: { wall_stucco: { polyhaven: 'demo_wall', resolution: '1k' } },
-    };
-
-    // 1) Offline resolve against cache-1k succeeds
-    const resolved = await resolveRecipeAssets(phRecipe, cache1k, () => {}, { offline: true });
-    assert.equal(resolved.textures.demo_wall.resolution, '1k');
-    assert.equal(resolved.hdris.demo_sky.resolution, '1k');
-
-    // 2) Full offline buildStaticBundle: ALWAYS executes even on a clean fresh clone (no cache skip!)
-    // First verify real fetchOidnWeights fails offline when OIDN is missing
-    const recipePath = path.join(tmpRoot, 'ph.json');
-    const phRecipeWithSmallAlias = { ...phRecipe, render: { oidnWeights: 'small' } };
-    await fsp.writeFile(recipePath, JSON.stringify(phRecipeWithSmallAlias, null, 2));
-    await assert.rejects(
-      () =>
-        buildStaticBundle({
-          pkgRoot: tmpRoot,
-          workspaceRoot: tmpRoot,
-          recipePath,
-          outDir: path.join(tmpRoot, 'out-fail'),
-          resolution: '1k',
-          offline: true,
-        }),
-      /Offline mode.*OIDN/i,
-    );
-
-    // Then run the FULL Poly Haven 1K offline bundle build unconditionally (staging real OIDN if cached, else deterministic stub)
-    await fsp.mkdir(path.join(tmpRoot, 'cache', 'oidn'), { recursive: true });
-    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-    await fsp.symlink(path.join(PKG_ROOT, 'lib'), path.join(tmpRoot, 'lib'), linkType);
-    await fsp.symlink(path.join(PKG_ROOT, 'node_modules'), path.join(tmpRoot, 'node_modules'), linkType);
-
-    const localSmallOidn = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.small.file);
-    const targetSmallOidn = path.join(tmpRoot, 'cache', 'oidn', WEIGHT_SOURCES.small.file);
-    let oidnFetcher = fetchOidnWeights;
-    if (fs.existsSync(localSmallOidn)) {
-      await fsp.copyFile(localSmallOidn, targetSmallOidn);
-    } else {
-      await fsp.writeFile(targetSmallOidn, Buffer.alloc(1024, 0x55));
-      oidnFetcher = async (_dir, profile) => ({
-        profile,
-        file: WEIGHT_SOURCES[profile].file,
-        path: targetSmallOidn,
-        bytes: 1024,
-        sha256: WEIGHT_SOURCES[profile].sha256,
-        cached: true,
-        verified: true,
-      });
-    }
-
-    const phOut = path.join(tmpRoot, 'deploy-ph-1k');
-    const phStats = await buildStaticBundle({
-      pkgRoot: tmpRoot,
-      workspaceRoot: tmpRoot,
-      recipePath,
-      outDir: phOut,
-      resolution: '1k',
-      offline: true,
-      oidnFetcher,
+  // Find a free port and test `serve --json`
+  const freePort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
     });
-    assert.equal(phStats.textureCount, 1);
-    assert.equal(phStats.hdriCount, 1);
-    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'textures', 'demo_wall', 'diffuse.jpg')));
-    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'hdris', 'demo_sky', 'demo_sky_1k.hdr')));
-    assert.ok(fs.existsSync(path.join(phOut, 'assets', 'oidn', WEIGHT_SOURCES.small.file)));
-    assert.ok(fs.existsSync(path.join(phOut, 'lib', 'constants.mjs')));
-    assert.ok(fs.existsSync(path.join(phOut, 'lib', 'progress-ui.mjs')));
-    const portableIndex = JSON.parse(await fsp.readFile(path.join(phOut, 'assets', 'resolved-assets.json'), 'utf8'));
-    assert.deepEqual(Object.keys(portableIndex).sort(), ['hdris', 'textures']);
-    // Alias "small" MUST be normalized to the real .tza filename inside built recipe.json
-    const builtPhRecipe = JSON.parse(await fsp.readFile(path.join(phOut, 'recipe.json'), 'utf8'));
-    assert.equal(builtPhRecipe.render.oidnWeights, WEIGHT_SOURCES.small.file);
-
-    // 2b) Pure procedural offline buildStaticBundle (always executes)
-    const procOut = path.join(tmpRoot, 'deploy-proc');
-    const procRecipePath = path.join(tmpRoot, 'proc.json');
-    const inspected = await inspectGlbFile(glbPath);
-    const { recipe: procRecipe } = generateRecipeFromGlb(inspected, { modelUrl: '/dist/fixture.glb', source: 'procedural' });
-    procRecipe.render.oidnWeights = 'small';
-    await fsp.writeFile(procRecipePath, JSON.stringify(procRecipe, null, 2));
-
-    const stats = await buildStaticBundle({
-      pkgRoot: tmpRoot,
-      workspaceRoot: tmpRoot,
-      recipePath: procRecipePath,
-      outDir: procOut,
-      resolution: '1k',
-      offline: true,
-      oidnFetcher,
-    });
-    assert.ok(stats.fileCount > 100);
-    assert.equal(stats.textureCount, 0);
-    assert.ok(fs.existsSync(path.join(procOut, 'lib', 'constants.mjs')));
-    assert.ok(fs.existsSync(path.join(procOut, 'lib', 'progress-ui.mjs')));
-    assert.ok(fs.existsSync(path.join(procOut, 'assets', 'oidn', WEIGHT_SOURCES.small.file)));
-  } finally {
-    await fsp.unlink(path.join(tmpRoot, 'lib')).catch(() => {});
-    await fsp.unlink(path.join(tmpRoot, 'node_modules')).catch(() => {});
-    await fsp.rm(tmpRoot, { recursive: true, force: true });
-  }
-});
-
-test('MCP stdio server handles version negotiation, null/malformed/batch/notifications, and all tool paths', async () => {
-  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'lookdev-mcp-test-'));
-  const child = spawn(process.execPath, [path.join(PKG_ROOT, 'bin', 'mcp.mjs')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
+    s.on('error', reject);
   });
 
-  let exitedEarly = false;
-  child.on('exit', () => { exitedEarly = true; });
+  const child = spawn(
+    process.execPath,
+    [CLI_PATH, 'serve', 'dist/stage.glb', '--port', String(freePort), '--no-denoise', '--offline', '--json'],
+    { cwd: PKG_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
 
   try {
-    const distDir = path.join(tmpRoot, 'dist');
-    await fsp.mkdir(distDir, { recursive: true });
-    const glbPath = path.join(distDir, 'mcp-fixture.glb');
-    const recipeOut = path.join(tmpRoot, 'mcp-fixture.procedural.json');
-    const uncachedRecipe = path.join(tmpRoot, 'uncached.json');
-    await fsp.writeFile(glbPath, buildFixtureGlb({ materials: ['wall_stucco', 'roof_tile', 'hair'] }));
-    await fsp.writeFile(
-      uncachedRecipe,
-      JSON.stringify({
-        model: '/dist/mcp-fixture.glb',
-        environments: { afternoon: { polyhaven: 'nonexistent_sky_xyz', resolution: '1k' } },
-        cameras: { hero: { position: [5, 3, 5], target: [0, 1, 0] } },
-        materials: { wall_stucco: { polyhaven: 'nonexistent_tex_xyz', resolution: '1k' } },
-      }),
-    );
-
-    const messages = [];
-    let buf = '';
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (line) messages.push(JSON.parse(line));
-      }
-    });
-
-    const waitCount = (n) =>
-      new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error(`MCP test timed out waiting for ${n} messages (got ${messages.length})`)), 8000);
-        const check = setInterval(() => {
-          if (messages.length >= n) {
-            clearInterval(check);
-            clearTimeout(t);
-            resolve();
-          }
-        }, 25);
+    const parsed = await new Promise((resolve, reject) => {
+      let buf = '';
+      let errBuf = '';
+      const timer = setTimeout(() => reject(new Error(`serve --json timed out. stdout=${buf} stderr=${errBuf}`)), 10000);
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        try {
+          const obj = JSON.parse(buf);
+          clearTimeout(timer);
+          resolve(obj);
+        } catch {
+          // Wait for complete JSON payload
+        }
       });
+      child.stderr.on('data', (chunk) => { errBuf += chunk.toString('utf8'); });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`serve --json exited early (code=${code}): stdout=${buf} stderr=${errBuf}`));
+      });
+    });
 
-    const sendRaw = (str) => child.stdin.write(str + '\n');
-    const sendJson = (obj) => sendRaw(JSON.stringify(obj));
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.command, 'serve');
+    assert.equal(parsed.data.url, `http://127.0.0.1:${freePort}/`);
+    assert.ok(Array.isArray(parsed.warnings));
 
-    // 1) Protocol version negotiation (2025-06-18 and 2024-11-05)
-    sendJson({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
-    sendJson({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
-    // 2) Malformed / null / missing jsonrpc / empty batch must NOT crash the server
-    sendRaw('null');
-    sendRaw('{broken');
-    sendRaw('[]');
-    sendJson({ id: 3, method: 'ping' }); // missing jsonrpc: "2.0" -> -32600
-    // 3) Notification without id MUST produce zero responses, followed by a batch request
-    sendJson({ jsonrpc: '2.0', method: 'tools/list' });
-    sendJson([
-      { jsonrpc: '2.0', id: 10, method: 'ping' },
-      { jsonrpc: '2.0', method: 'tools/list' },
-      { jsonrpc: '2.0', id: 11, method: 'tools/list' },
-    ]);
-    await waitCount(7);
-    assert.equal(exitedEarly, false);
-
-    assert.equal(messages[0].result.protocolVersion, '2025-06-18');
-    assert.equal(messages[1].result.protocolVersion, '2024-11-05');
-    assert.equal(messages[2].error.code, -32600); // null -> Invalid Request
-    assert.equal(messages[3].error.code, -32700); // parse error
-    assert.equal(messages[4].error.code, -32600); // empty batch -> Invalid Request
-    assert.equal(messages[5].error.code, -32600); // missing jsonrpc -> Invalid Request
-    assert.ok(Array.isArray(messages[6]));
-    assert.equal(messages[6].length, 2); // notification suppressed inside batch
-    assert.equal(messages[6][0].id, 10);
-    assert.equal(messages[6][1].id, 11);
-
-    // 4) Exercise tool calls: success, execution errors (isError: true), and protocol errors (-32602)
-    sendJson({
-      jsonrpc: '2.0',
-      id: 20,
-      method: 'tools/call',
-      params: { name: 'lookdev_init', arguments: { modelPath: glbPath, outPath: recipeOut, root: tmpRoot, source: 'procedural' } },
-    });
-    await waitCount(8);
-    const initData = JSON.parse(messages[7].result.content[0].text);
-    assert.equal(messages[7].result.isError, false);
-    assert.equal(initData.ok, true);
-    assert.ok(initData.unmatched.some((u) => u.name === 'hair'));
-
-    sendJson({
-      jsonrpc: '2.0',
-      id: 21,
-      method: 'tools/call',
-      params: { name: 'lookdev_validate', arguments: { recipePath: recipeOut, root: tmpRoot, offline: false } },
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 22,
-      method: 'tools/call',
-      params: { name: 'lookdev_fetch', arguments: { recipePath: uncachedRecipe, resolution: '1k', offline: true } },
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 23,
-      method: 'tools/call',
-      params: { name: 'lookdev_build', arguments: { recipePath: uncachedRecipe, outDir: path.join(tmpRoot, 'out'), root: tmpRoot, resolution: '1k', offline: true } },
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 24,
-      method: 'tools/call',
-      params: { name: 'lookdev_render', arguments: { recipePath: recipeOut } }, // missing required outPath -> -32602
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 25,
-      method: 'tools/call',
-      params: { name: 'nonexistent_tool', arguments: {} }, // unknown tool -> -32602
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 26,
-      method: 'tools/call',
-      params: { name: 'lookdev_render', arguments: { recipePath: recipeOut, outPath: path.join(tmpRoot, 'a.png'), samples: 'bad' } }, // wrong type -> -32602
-    });
-    sendJson({
-      jsonrpc: '2.0',
-      id: 27,
-      method: 'tools/call',
-      params: { name: 'lookdev_validate', arguments: { recipePath: '   ' } }, // whitespace-only string -> -32602
-    });
-    await waitCount(15);
-
-    assert.equal(messages[8].result.isError, false); // validate success
-    assert.equal(messages[9].result.isError, true); // execution error: offline fetch missing asset
-    assert.equal(messages[10].result.isError, true); // execution error: offline build missing asset
-    assert.equal(messages[11].error.code, -32602); // protocol error: missing outPath
-    assert.equal(messages[12].error.code, -32602); // protocol error: unknown tool
-    assert.equal(messages[13].error.code, -32602); // protocol error: samples wrong type
-    assert.equal(messages[14].error.code, -32602); // protocol error: whitespace-only recipePath
+    const probe = await fetch(parsed.data.url, { redirect: 'manual' });
+    assert.equal(probe.status, 302);
   } finally {
     child.kill();
-    await fsp.rm(tmpRoot, { recursive: true, force: true });
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once('close', resolve);
+    });
   }
 });

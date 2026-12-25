@@ -1,18 +1,25 @@
 {
   "name": "sculta-lookdev",
-  "version": "0.1.0",
-  "description": "AI-native photorealistic PBR material binding, metric world-space UV projection, CC0 Poly Haven asset resolution, and GPU Monte Carlo path tracing for Sculta GLB models.",
+  "version": "1.0.0",
+  "description": "Photorealistic PBR material preview, metric box UV projection, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zh1end92/sculta-lookdev.git"
+  },
+  "homepage": "https://github.com/zh1end92/sculta-lookdev#readme",
+  "bugs": {
+    "url": "https://github.com/zh1end92/sculta-lookdev/issues"
+  },
   "engines": {
     "node": ">=20"
   },
   "bin": {
-    "sculta-lookdev": "./bin/cli.mjs",
-    "sculta-lookdev-mcp": "./bin/mcp.mjs"
+    "sculta-lookdev": "./bin/cli.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/core.test.mjs",
     "test:gpu": "node test/gpu-smoke.mjs"
   },
   "files": [
@@ -24,8 +31,11 @@
     "examples/",
     "docs/",
     "test/",
+    "SKILL.md",
+    "CHANGELOG.md",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "README.zh-CN.md"
   ],
   "dependencies": {
     "oidn-webgpu": "^0.7.1",

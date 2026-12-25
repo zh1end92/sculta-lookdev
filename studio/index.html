@@ -110,17 +110,33 @@
   </div>
 </div>
 
+<script>
+// Early non-module error capture so missing ES module / importmap assets fail fast instead of hanging until render timeout
+(function () {
+  var qs = new URLSearchParams(location.search);
+  var headless = qs.get('headless') === '1';
+  var saveId = qs.get('saveId') || qs.get('sessionId') || '';
+  if (!headless || !saveId) return;
+  window.addEventListener('error', function (ev) {
+    var target = ev && ev.target;
+    if (target && target.tagName === 'SCRIPT') {
+      var msg = 'Failed to load studio module script: ' + (target.src || 'inline module (check importmap / dependencies)');
+      fetch('/__error?id=' + encodeURIComponent(saveId), { method: 'POST', body: msg }).catch(function () {});
+    }
+  }, true);
+})();
+</script>
+
 <script type="module">
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { ScultaLookdevStudio } from '/sculta-lookdev/lib/lookdev-engine.mjs';
-import { applyProgressToUi } from '/sculta-lookdev/lib/progress-ui.mjs';
+import { ScultaLookdevStudio } from '/sculta-lookdev/lib/engine/studio-engine.mjs';
+import { applyProgressToUi } from '/sculta-lookdev/lib/engine/progress-ui.mjs';
 
 const qs = new URLSearchParams(location.search);
-const recipeUrl = qs.get('recipe') || '/sculta-lookdev/recipes/nobita.lookdev.json';
-const cacheBaseUrl = qs.get('cacheBase') || '/sculta-lookdev/cache';
-const oidnBaseUrl = qs.get('oidnBase') || '/sculta-lookdev/cache';
+const sessionId = qs.get('sessionId') || '';
+const sessionUrl = sessionId ? `/__session?id=${encodeURIComponent(sessionId)}` : '/__session';
 const headless = qs.get('headless') === '1';
-const saveId = qs.get('saveId') || '';
+const saveId = qs.get('saveId') || sessionId;
 const envParam = qs.get('env') || undefined;
 const camParam = qs.get('camera') || undefined;
 const modeParam = qs.get('mode') || 'pbr';
@@ -144,6 +160,18 @@ function logHeadless(msg) {
   }
 }
 
+let rafId = 0;
+let loopStopped = false;
+
+function stopHeadlessStudio(studio) {
+  loopStopped = true;
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  try { studio?.dispose?.(); } catch {}
+}
+
 window.addEventListener('error', (e) => reportError(e.error || e.message));
 window.addEventListener('unhandledrejection', (e) => reportError(e.reason || 'Unhandled rejection'));
 
@@ -152,8 +180,11 @@ function reportError(err) {
   statusMsg.textContent = '初始化失败';
   errbox.style.display = 'block';
   errbox.textContent = msg;
-  if (headless && saveId) {
-    fetch(`/__error?id=${encodeURIComponent(saveId)}`, { method: 'POST', body: msg }).catch(() => {});
+  if (headless) {
+    stopHeadlessStudio(window.__lookdev);
+    if (saveId) {
+      fetch(`/__error?id=${encodeURIComponent(saveId)}`, { method: 'POST', body: msg }).catch(() => {});
+    }
   }
 }
 
@@ -163,6 +194,8 @@ async function uploadHeadlessRender(studio) {
   uploaded = true;
   logHeadless('capturing PNG from WebGPU canvas...');
   const blob = await studio.capturePngBlob();
+  // Stop render loop and release WebGPU resources before Node tears down the browser process
+  stopHeadlessStudio(studio);
   await fetch(`/__save?id=${encodeURIComponent(saveId)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'image/png' },
@@ -175,9 +208,7 @@ try {
   logHeadless('page loaded, starting ScultaLookdevStudio');
   const studio = new ScultaLookdevStudio({
     canvasContainer: document.getElementById('stage'),
-    recipeUrl,
-    cacheBaseUrl,
-    oidnBaseUrl,
+    sessionUrl,
     onStatus: (text) => {
       statusMsg.textContent = text;
       stageLabel.textContent = text;
@@ -308,7 +339,8 @@ try {
   }
 
   function loop() {
-    requestAnimationFrame(loop);
+    if (loopStopped) return;
+    rafId = requestAnimationFrame(loop);
     studio.renderFrame();
   }
   loop();

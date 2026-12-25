@@ -3,6 +3,10 @@ cache/
 cache-*/
 .tmp-edge-profile/
 deploy/
+dist/*.png
+recipes/*.draft.json
+recipes/*.ci-draft.json
+_tmp*/
 *.log
 .DS_Store
 Thumbs.db

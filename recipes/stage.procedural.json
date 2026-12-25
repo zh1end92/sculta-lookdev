@@ -8,7 +8,6 @@
     "maxBounces": 4,
     "targetSamples": 24,
     "denoise": true,
-    "oidnWeights": "rt_hdr_alb_nrm.tza",
     "proceduralSize": 512,
     "interactiveScale": 1,
     "exposure": 1,

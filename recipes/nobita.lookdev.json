@@ -1,15 +1,13 @@
 {
   "name": "Nobi Residence (大雄家 · 写实光影版)",
   "model": "/dist/nobita.glb",
-  "defaultTextureResolution": "2k",
-  "defaultHdriResolution": "2k",
+  "resolution": "1k",
   "defaultEnvironment": "afternoon",
   "defaultCamera": "hero",
   "render": {
     "maxBounces": 4,
     "targetSamples": 24,
     "denoise": true,
-    "oidnWeights": "rt_hdr_alb_nrm.tza",
     "interactiveScale": 1.0,
     "exposure": 1.0,
     "groundBackdrop": {
@@ -24,7 +22,6 @@
     "afternoon": {
       "label": "晴朗午后",
       "polyhaven": "kloofendal_48d_partly_cloudy_puresky",
-      "resolution": "2k",
       "intensity": 1.12,
       "rotationYDeg": 130,
       "backgroundBlur": 0.015,
@@ -41,7 +38,6 @@
     "golden": {
       "label": "黄金黄昏",
       "polyhaven": "belfast_sunset_puresky",
-      "resolution": "2k",
       "intensity": 1.25,
       "rotationYDeg": 230,
       "backgroundBlur": 0.02,
@@ -58,7 +54,6 @@
     "dusk": {
       "label": "暮色蓝调",
       "polyhaven": "evening_road_01_puresky",
-      "resolution": "2k",
       "intensity": 0.62,
       "rotationYDeg": 160,
       "backgroundBlur": 0.03,

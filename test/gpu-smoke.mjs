@@ -1,217 +1,361 @@
 #!/usr/bin/env node
 /**
- * Real-GPU end-to-end WebGPU smoke suite (requires local Chrome/Edge with WebGPU).
- * Strict release gate by default: ALL 3 checks must execute and pass (exit 1 if required caches are missing).
- * Pass `--allow-partial` only for local dev when 1K Poly Haven cache has not been fetched yet.
+ * Strict Real-GPU WebGPU End-to-End Smoke Suite for sculta-lookdev v1.0.
  *
- * Checks:
- *   1) Procedural + extra `lights` (`point` + `rect`) + unnamed `@mat:*` + unassigned `@mesh:0:prim:2` ("House Node.001") + `--res 1k` + OIDN ("balanced" alias)
- *   2) Intentional OIDN failure fallback (missing weights -> denoise-error warning -> valid raw PNG)
- *   3) Real Poly Haven 1K render (`recipes/nobita.lookdev.json --res 1k`) with OIDN enabled & 0 warnings
+ * Requires a WebGPU-capable local Chrome/Edge browser.
+ * Exercises ALL 5 release-gate GPU scenarios with zero silent skips:
+ *   1. Direct Sculta 0.5.0 GLB (`dist/showcase050.glb`) zero-recipe `--quality fast` render:
+ *      verifies model camera (`sculta_hero`), model sun+point lights, `box_uv()`, `vcolor()`,
+ *      shared-mesh studs, OIDN denoising, and unconditional `WARN_UNASSIGNED_PART` (`bare_pin`).
+ *   2. Direct Sculta 0.5.0 GLB with inline `--mat` preset overrides (including volumetric `glass`)
+ *      + `--env golden` override.
+ *   3. Generated GLB fixture with embedded PNG `baseColorTexture` + `EXT_mesh_gpu_instancing`:
+ *      verifies real WebGPU rendering and confirms colored textured pixels appear in output PNG.
+ *   4. OIDN auto-fallback: intentional missing OIDN URL triggers `WARN_DENOISE_FALLBACK` and
+ *      still saves a valid non-denoised PNG.
+ *   5. Full Poly Haven 1K offline photorealistic render (`recipes/nobita.lookdev.json`) via the
+ *      unified `cache/polyhaven/` + `cache/oidn/` cache with 0 warnings.
+ *
+ * Usage:
+ *   node test/gpu-smoke.mjs
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runRender } from '../lib/commands.mjs';
-import { verifyMagicBytes } from '../lib/polyhaven.mjs';
-import { WEIGHT_SOURCES } from '../lib/oidn.mjs';
-import { getAssetCacheDir, getOidnCacheDir } from '../lib/cache-paths.mjs';
+import zlib from 'node:zlib';
+import { PKG_ROOT } from '../lib/runtime/workspace-paths.mjs';
+import { runRender, runValidate } from '../lib/runtime/workflows.mjs';
+import { WARNING_CODES } from '../lib/core/errors.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_ROOT = path.resolve(__dirname, '..');
-const ALLOW_PARTIAL = process.argv.includes('--allow-partial');
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-function buildSmokeSceneGlb() {
-  // Three faces on a node named "House Node.001" (spaces + dot -> sanitized by Three.js):
-  //   prim 0 -> unnamed material 0 (`@mat:0`)
-  //   prim 1 -> unnamed material 1 (`@mat:1`)
-  //   prim 2 -> NO material assigned (`@mesh:0:prim:2`)
+function assertValidPng(filePath, minBytes = 5_000) {
+  assert.ok(fs.existsSync(filePath), `Expected PNG at ${filePath}`);
+  const buf = fs.readFileSync(filePath);
+  assert.ok(buf.length >= minBytes, `PNG too small (${buf.length} bytes < ${minBytes})`);
+  assert.ok(buf.subarray(0, 8).equals(PNG_MAGIC), 'Output file does not have a valid PNG header');
+  return buf;
+}
+
+/** Minimal 8-bit RGB/RGBA PNG pixel decoder using built-in zlib (no external deps). */
+function decodePngRgbStats(buf) {
+  let off = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = 6;
+  const idats = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  assert.ok(bpp > 0 && width > 0 && height > 0, `Unsupported PNG format (colorType=${colorType})`);
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const stride = width * bpp;
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  let strongRedPixels = 0;
+  let nonNeutralPixels = 0;
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowOff = y * (stride + 1) + 1;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? cur[x - bpp] : 0;
+      const b = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      let val = raw[rowOff + x];
+      if (filter === 1) val = (val + a) & 0xff;
+      else if (filter === 2) val = (val + b) & 0xff;
+      else if (filter === 3) val = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (val + pr) & 0xff;
+      }
+      cur[x] = val;
+    }
+    for (let px = 0; px < width; px++) {
+      const r = cur[px * bpp];
+      const g = cur[px * bpp + 1];
+      const bl = cur[px * bpp + 2];
+      if (r - g > 45 && r - bl > 45) strongRedPixels++;
+      if (Math.max(r, g, bl) - Math.min(r, g, bl) > 25) nonNeutralPixels++;
+    }
+    prev.set(cur);
+  }
+  return { width, height, strongRedPixels, nonNeutralPixels };
+}
+
+/** Builds a self-contained GLB with an embedded vivid-red PNG baseColorTexture + 3x EXT_mesh_gpu_instancing quads. */
+function buildEmbeddedTextureInstancingGlb() {
+  // 1x1 vivid red PNG (#e61919)
+  const redPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  // Two-triangle double-sided front quad [-0.45..0.45] on XY plane
   const pos = new Float32Array([
-    -1, 0, 1, 1, 0, 1, 1, 2, 1, -1, 0, 1, 1, 2, 1, -1, 2, 1,
-    -1, 2, 1, 1, 2, 1, 1, 2, -1, -1, 2, 1, 1, 2, -1, -1, 2, -1,
-    1, 0, 1, 1, 0, -1, 1, 2, -1, 1, 0, 1, 1, 2, -1, 1, 2, 1,
+    -0.45, 0.0, 0.0,
+     0.45, 0.0, 0.0,
+     0.45, 0.9, 0.0,
+    -0.45, 0.9, 0.0,
   ]);
-  const binRaw = Buffer.from(pos.buffer);
-  const binPad = (4 - (binRaw.length % 4)) % 4;
-  const binChunk = Buffer.concat([binRaw, Buffer.alloc(binPad)]);
+  const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+  const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+  const instTrans = new Float32Array([
+    -1.2, 0, 0,
+     0.0, 0, 0,
+     1.2, 0, 0,
+  ]);
+
+  const chunks = [];
+  const appendAligned = (buf) => {
+    const offset = chunks.reduce((s, c) => s + c.length, 0);
+    chunks.push(buf);
+    const pad = (4 - (buf.length % 4)) % 4;
+    if (pad) chunks.push(Buffer.alloc(pad));
+    return { byteOffset: offset, byteLength: buf.length };
+  };
+
+  const bvPos = appendAligned(Buffer.from(pos.buffer));
+  const bvUv = appendAligned(Buffer.from(uv.buffer));
+  const bvIdx = appendAligned(Buffer.from(idx.buffer));
+  const bvInst = appendAligned(Buffer.from(instTrans.buffer));
+  const bvImg = appendAligned(redPng);
+  const bin = Buffer.concat(chunks);
+
   const gltf = {
-    asset: { version: '2.0', generator: 'gpu-smoke' },
+    asset: { version: '2.0', generator: 'sculta-core 0.5', extras: { sculta_yup: true } },
+    extensionsUsed: ['EXT_mesh_gpu_instancing'],
     scene: 0,
-    scenes: [{ nodes: [0] }],
-    nodes: [{ name: 'House Node.001', mesh: 0 }],
-    meshes: [
+    scenes: [{ nodes: [0, 1] }],
+    cameras: [{ name: 'front_cam', type: 'perspective', perspective: { yfov: (42 * Math.PI) / 180, znear: 0.05, zfar: 100 } }],
+    images: [{ bufferView: 4, mimeType: 'image/png' }],
+    textures: [{ source: 0 }],
+    materials: [
       {
-        name: 'SmokeCube',
-        primitives: [
-          { attributes: { POSITION: 0 }, material: 0 },
-          { attributes: { POSITION: 1 }, material: 1 },
-          { attributes: { POSITION: 2 } },
-        ],
+        name: 'red_textured_panel',
+        doubleSided: true,
+        pbrMetallicRoughness: {
+          baseColorFactor: [1, 1, 1, 1],
+          metallicFactor: 0.0,
+          roughnessFactor: 0.65,
+          baseColorTexture: { index: 0 },
+        },
       },
     ],
-    materials: [
-      { pbrMetallicRoughness: { baseColorFactor: [0.8, 0.7, 0.6, 1] } },
-      { pbrMetallicRoughness: { baseColorFactor: [0.6, 0.25, 0.2, 1] } },
+    nodes: [
+      {
+        name: 'instanced_panels',
+        mesh: 0,
+        extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 3 } } },
+      },
+      { name: 'front_cam', camera: 0, translation: [0, 0.45, 3.6], rotation: [0, 0, 0, 1] },
     ],
-    buffers: [{ byteLength: binRaw.length }],
-    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: binRaw.length }],
+    meshes: [
+      {
+        name: 'PanelMesh',
+        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 2, material: 0, mode: 4 }],
+      },
+    ],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, ...bvPos },
+      { buffer: 0, ...bvUv },
+      { buffer: 0, ...bvIdx },
+      { buffer: 0, ...bvInst },
+      { buffer: 0, ...bvImg },
+    ],
     accessors: [
-      { bufferView: 0, byteOffset: 0, componentType: 5126, count: 6, type: 'VEC3', min: [-1, 0, 1], max: [1, 2, 1] },
-      { bufferView: 0, byteOffset: 72, componentType: 5126, count: 6, type: 'VEC3', min: [-1, 2, -1], max: [1, 2, 1] },
-      { bufferView: 0, byteOffset: 144, componentType: 5126, count: 6, type: 'VEC3', min: [1, 0, -1], max: [1, 2, 1] },
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.45, 0, 0], max: [0.45, 0.9, 0] },
+      { bufferView: 1, componentType: 5126, count: 4, type: 'VEC2' },
+      { bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR' },
+      { bufferView: 3, componentType: 5126, count: 3, type: 'VEC3' },
     ],
   };
+
   const jsonRaw = Buffer.from(JSON.stringify(gltf), 'utf8');
   const jsonPad = (4 - (jsonRaw.length % 4)) % 4;
   const jsonChunk = Buffer.concat([jsonRaw, Buffer.alloc(jsonPad, 0x20)]);
-  const total = 12 + 8 + jsonChunk.length + 8 + binChunk.length;
-  const out = Buffer.alloc(total);
-  out.writeUInt32LE(0x46546c67, 0);
-  out.writeUInt32LE(2, 4);
-  out.writeUInt32LE(total, 8);
-  out.writeUInt32LE(jsonChunk.length, 12);
-  out.writeUInt32LE(0x4e4f534a, 16);
-  jsonChunk.copy(out, 20);
-  const off = 20 + jsonChunk.length;
-  out.writeUInt32LE(binChunk.length, off);
-  out.writeUInt32LE(0x004e4942, off + 4);
-  binChunk.copy(out, off + 8);
-  return out;
-}
+  const totalLength = 12 + 8 + jsonChunk.length + 8 + bin.length;
 
-async function assertValidPng(filePath) {
-  const buf = await fsp.readFile(filePath);
-  assert.ok(buf.length > 2000, `Expected non-trivial PNG at ${filePath}, got ${buf.length} bytes`);
-  assert.equal(verifyMagicBytes(buf, '.png'), true, `Invalid PNG header at ${filePath}`);
-  return buf.length;
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLength, 8);
+
+  const jsonHdr = Buffer.alloc(8);
+  jsonHdr.writeUInt32LE(jsonChunk.length, 0);
+  jsonHdr.writeUInt32LE(0x4e4f534a, 4);
+
+  const binHdr = Buffer.alloc(8);
+  binHdr.writeUInt32LE(bin.length, 0);
+  binHdr.writeUInt32LE(0x004e4942, 4);
+
+  return Buffer.concat([header, jsonHdr, jsonChunk, binHdr, bin]);
 }
 
 async function main() {
-  const oidnPath = path.join(getOidnCacheDir(PKG_ROOT), 'oidn', WEIGHT_SOURCES.balanced.file);
-  if (!fs.existsSync(oidnPath)) {
-    throw new Error(`Missing OIDN cache at ${oidnPath}. Run "node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k" first.`);
-  }
-  const cache1kIndex = path.join(getAssetCacheDir(PKG_ROOT, '1k'), 'resolved-assets.json');
-  const has1kCache = fs.existsSync(cache1kIndex);
-  if (!has1kCache && !ALLOW_PARTIAL) {
-    throw new Error(
-      `Missing 1K Poly Haven cache at ${cache1kIndex}. Run "node bin/cli.mjs fetch recipes/nobita.lookdev.json --res 1k" first (or pass --allow-partial to run 2/3 checks).`,
-    );
-  }
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-gpu-v1-'));
+  console.log(`[gpu-smoke] Workspace: ${tmpDir}`);
 
-  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-gpu-smoke-'));
   try {
-    const glbPath = path.join(tmpRoot, 'smoke.glb');
-    await fsp.writeFile(glbPath, buildSmokeSceneGlb());
+    // -------------------------------------------------------------------------
+    // Case 1: Zero-recipe direct Sculta 0.5.0 GLB fast preview
+    // -------------------------------------------------------------------------
+    const showcaseGlb = path.join(PKG_ROOT, 'dist', 'showcase050.glb');
+    assert.ok(fs.existsSync(showcaseGlb), 'dist/showcase050.glb must exist');
 
-    const baseRecipe = {
-      name: 'GPU Smoke Scene',
-      model: '/smoke.glb',
-      defaultEnvironment: 'afternoon',
-      defaultCamera: 'hero',
-      render: {
-        maxBounces: 2,
-        targetSamples: 4,
-        denoise: true,
-        oidnWeights: 'balanced',
-        proceduralSize: 128,
-        exposure: 1.0,
-        groundBackdrop: { enabled: true, size: 20, y: -0.01, color: [0.5, 0.5, 0.5], roughness: 0.9 },
-      },
-      environments: {
-        afternoon: {
-          label: 'Day',
-          proceduralSky: { sunElevationDeg: 40, sunAzimuthDeg: 35, cloudCover: 0.2, sunRadiance: 40, skyRadiance: 1.2 },
-          intensity: 1.0,
-          exposure: 1.0,
-        },
-      },
-      cameras: {
-        hero: { label: 'Hero', position: [4, 3, 5], target: [0, 1, 0], fov: 40, fStop: 8, focusDistance: 6 },
-      },
-      lights: [
-        { type: 'point', position: [2, 2.5, 2], color: [1, 0.9, 0.7], intensity: 12, distance: 10, decay: 2 },
-        { type: 'rect', position: [-2, 2.5, 2], target: [0, 1, 0], color: [0.8, 0.9, 1.0], intensity: 6, width: 1.2, height: 1.2, visibleToCameraRays: false },
-      ],
-      materials: {
-        '@mat:0': { procedural: { type: 'stucco', baseColor: [0.8, 0.75, 0.7] }, tileSizeMeters: 1.0 },
-        '@mat:1': { procedural: { type: 'terracotta_tile', baseColor: [0.7, 0.3, 0.2] }, tileSizeMeters: 1.0 },
-        '@mesh:0:prim:2': { procedural: { type: 'concrete', baseColor: [0.6, 0.6, 0.6] }, tileSizeMeters: 1.0 },
-      },
-    };
-
-    // Case 1: --res 1k + unnamed @mat:* + unassigned @mesh:0:prim:2 + lights + oidnWeights="balanced" alias
-    console.log('[gpu-smoke] 1/3 Rendering procedural + lights + unnamed/unassigned materials + --res 1k + OIDN...');
-    const r1Path = path.join(tmpRoot, 'recipe-lights.json');
-    const out1 = path.join(tmpRoot, 'out1.png');
-    await fsp.writeFile(r1Path, JSON.stringify(baseRecipe, null, 2));
-    const res1 = await runRender({
-      recipePath: r1Path,
-      root: tmpRoot,
+    console.log('\n[gpu-smoke] 1/5: Direct Sculta 0.5.0 GLB zero-recipe --quality fast (auto-camera + model lights + vcolor + bare part warning + OIDN)...');
+    const out1 = path.join(tmpDir, 'case1_showcase050_native.png');
+    const r1 = await runRender({
+      inputPath: showcaseGlb,
       outPath: out1,
-      resolution: '1k',
-      width: 320,
-      height: 240,
-      samples: 4,
-      denoise: true,
+      quality: 'fast',
+      onLog: (m) => console.log(`  [gpu] ${m}`),
     });
-    const bytes1 = await assertValidPng(out1);
-    assert.deepEqual(res1.warnings, [], `Expected 0 warnings, got: ${JSON.stringify(res1.warnings)}`);
-    console.log(`  PASS (${res1.durationSec}s, ${bytes1} B, warnings=0)`);
-
-    // Case 2: Intentional OIDN missing weights -> must log denoise fallback warning AND produce valid raw PNG
-    console.log('[gpu-smoke] 2/3 Verifying OIDN failure auto-fallback to raw render...');
-    const badOidnRecipe = structuredClone(baseRecipe);
-    badOidnRecipe.render.oidnWeights = 'intentionally_missing_weights.tza';
-    const r2Path = path.join(tmpRoot, 'recipe-bad-oidn.json');
-    const out2 = path.join(tmpRoot, 'out2.png');
-    await fsp.writeFile(r2Path, JSON.stringify(badOidnRecipe, null, 2));
-    const res2 = await runRender({
-      recipePath: r2Path,
-      root: tmpRoot,
-      outPath: out2,
-      width: 320,
-      height: 240,
-      samples: 4,
-      denoise: true,
-    });
-    const bytes2 = await assertValidPng(out2);
+    const b1 = assertValidPng(out1, 10_000).length;
+    assert.equal(r1.data.camera, 'sculta_hero', 'Must auto-select Sculta 0.5.0 exported camera');
+    assert.equal(r1.data.width, 800);
+    assert.equal(r1.data.height, 600);
+    assert.equal(r1.data.samples, 8);
+    assert.equal(r1.data.denoise, true);
     assert.ok(
-      res2.warnings.some((w) => /denoise fallback/i.test(w)),
-      `Expected denoise fallback warning, got: ${JSON.stringify(res2.warnings)}`,
+      r1.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART && w.message.includes('bare_pin')),
+      `Expected unconditional WARN_UNASSIGNED_PART for bare_pin, got: ${JSON.stringify(r1.warnings)}`,
     );
-    console.log(`  PASS (${res2.durationSec}s, ${bytes2} B, fallback warning captured)`);
+    assert.ok(
+      !r1.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Unexpected OIDN fallback: ${JSON.stringify(r1.warnings)}`,
+    );
+    console.log(`  PASS: ${r1.data.durationSec}s, ${(b1 / 1024).toFixed(1)} KB, camera=${r1.data.camera}, warnings=${r1.warnings.map((w) => w.code).join(',')}`);
 
-    // Case 3: Real Poly Haven 1K render with OIDN enabled
-    if (has1kCache) {
-      console.log('[gpu-smoke] 3/3 Rendering nobita.lookdev.json with --res 1k + OIDN...');
-      const out3 = path.join(tmpRoot, 'out3.png');
-      const res3 = await runRender({
-        recipePath: path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json'),
-        root: PKG_ROOT,
-        outPath: out3,
-        resolution: '1k',
-        width: 480,
-        height: 340,
-        samples: 4,
-        denoise: true,
-      });
-      const bytes3 = await assertValidPng(out3);
-      assert.deepEqual(res3.warnings, [], `Expected 0 warnings on 1k Poly Haven render, got: ${JSON.stringify(res3.warnings)}`);
-      console.log(`  PASS (${res3.durationSec}s, ${bytes3} B, warnings=0)`);
-      console.log('[gpu-smoke] ALL 3/3 GPU SMOKE CHECKS PASSED');
-    } else {
-      console.log('[gpu-smoke] PARTIAL (2/3 passed; 1K Poly Haven check skipped due to --allow-partial)');
-    }
+    // -------------------------------------------------------------------------
+    // Case 2: Direct Sculta 0.5.0 GLB with inline --mat presets (incl. volumetric glass) + --env golden
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 2/5: Direct Sculta 0.5.0 GLB + inline --mat presets (incl. glass) + --env golden...');
+    const out2 = path.join(tmpDir, 'case2_showcase050_presets.png');
+    const r2 = await runRender({
+      inputPath: showcaseGlb,
+      outPath: out2,
+      matFlag: 'pedestal=stone,gear_body=brushed_steel,accent_ring=brass,glass_dome=glass',
+      envKey: 'golden',
+      quality: 'fast',
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    const b2 = assertValidPng(out2, 10_000).length;
+    assert.equal(r2.data.env, 'golden');
+    assert.equal(r2.data.camera, 'sculta_hero');
+    assert.ok(
+      r2.warnings.some((w) => w.code === WARNING_CODES.UNASSIGNED_PART),
+      `Expected WARN_UNASSIGNED_PART with --mat, got: ${JSON.stringify(r2.warnings)}`,
+    );
+    assert.ok(
+      !r2.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Unexpected OIDN fallback: ${JSON.stringify(r2.warnings)}`,
+    );
+    console.log(`  PASS: ${r2.data.durationSec}s, ${(b2 / 1024).toFixed(1)} KB, env=${r2.data.env}`);
+
+    // -------------------------------------------------------------------------
+    // Case 3: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU pixel check
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 3/5: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU render & pixel check...');
+    const instGlb = path.join(tmpDir, 'embedded_tex_instancing.glb');
+    await fsp.writeFile(instGlb, buildEmbeddedTextureInstancingGlb());
+    const out3 = path.join(tmpDir, 'case3_embedded_tex_instancing.png');
+    const r3 = await runRender({
+      inputPath: instGlb,
+      root: tmpDir,
+      outPath: out3,
+      width: 320,
+      height: 240,
+      samples: 4,
+      quality: 'fast',
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    const png3 = assertValidPng(out3, 3_000);
+    const stats3 = decodePngRgbStats(png3);
+    assert.equal(r3.data.camera, 'front_cam');
+    assert.ok(
+      stats3.strongRedPixels >= 500,
+      `Expected embedded red baseColorTexture on instanced panels to produce >=500 strong-red pixels (got ${stats3.strongRedPixels})`,
+    );
+    assert.ok(
+      !r3.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Unexpected OIDN fallback: ${JSON.stringify(r3.warnings)}`,
+    );
+    console.log(`  PASS: ${r3.data.durationSec}s, ${(png3.length / 1024).toFixed(1)} KB, strongRedPixels=${stats3.strongRedPixels}`);
+
+    // -------------------------------------------------------------------------
+    // Case 4: Intentional OIDN missing URL -> automatic non-denoised fallback
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 4/5: OIDN missing weights -> graceful fallback + WARN_DENOISE_FALLBACK...');
+    const out4 = path.join(tmpDir, 'case4_oidn_fallback.png');
+    const r4 = await runRender({
+      inputPath: showcaseGlb,
+      outPath: out4,
+      quality: 'fast',
+      samples: 4,
+      oidnUrlOverride: '/sculta-lookdev/cache/oidn/intentionally_missing.tza',
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    const b4 = assertValidPng(out4, 10_000).length;
+    assert.ok(
+      r4.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Expected WARN_DENOISE_FALLBACK, got: ${JSON.stringify(r4.warnings)}`,
+    );
+    console.log(`  PASS: ${r4.data.durationSec}s, ${(b4 / 1024).toFixed(1)} KB, fallback warning verified`);
+
+    // -------------------------------------------------------------------------
+    // Case 5: Strict offline Poly Haven 1K recipe render (nobita.lookdev.json)
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 5/5: Strict offline Poly Haven 1K render (recipes/nobita.lookdev.json)...');
+    const nobitaRecipe = path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json');
+    const val = await runValidate({ recipePath: nobitaRecipe, offline: true });
+    assert.ok(
+      val.ok,
+      `Strict offline validation failed for nobita.lookdev.json (run \`node bin/cli.mjs fetch recipes/nobita.lookdev.json\` first): ${JSON.stringify([...val.data.errors, ...val.data.cacheErrors])}`,
+    );
+
+    const out5 = path.join(tmpDir, 'case5_nobita_1k.png');
+    const r5 = await runRender({
+      inputPath: nobitaRecipe,
+      outPath: out5,
+      camKey: 'hero',
+      envKey: 'afternoon',
+      quality: 'fast',
+      offline: true,
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    const b5 = assertValidPng(out5, 20_000).length;
+    assert.equal(r5.data.resolution, '1k');
+    assert.equal(r5.warnings.length, 0, `Expected 0 warnings on nobita render, got: ${JSON.stringify(r5.warnings)}`);
+    console.log(`  PASS: ${r5.data.durationSec}s, ${(b5 / 1024).toFixed(1)} KB, resolution=${r5.data.resolution}, warnings=0`);
+
+    console.log('\n[gpu-smoke] ALL 5/5 REAL-GPU V1.0 SMOKE CHECKS PASSED!');
   } finally {
-    await fsp.rm(tmpRoot, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 }
 
 main().catch((err) => {
-  console.error('[gpu-smoke] FAILED:', err);
+  console.error('\n[gpu-smoke] FAILED:', err?.stack || err);
   process.exit(1);
 });

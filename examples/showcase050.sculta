@@ -1,0 +1,45 @@
+# Sculta 0.5.0 Showcase Model for sculta-lookdev v1.0
+# Exercises: named materials, box_uv(), vcolor(), transmission/IOR, bare part,
+# shared-mesh inst(), glTF camera(), sun(), and KHR_lights_punctual light().
+# Recompile (must include --scene so camera/lights/named parts are exported):
+#   npx -y sculta-3d@0.5.0 eval --strict --scene --out dist/showcase050.glb examples/showcase050.sculta
+units("m")
+
+# Ground plinth with explicit Sculta 0.5.0 box_uv()
+pedestal = box(2.8, 2.8, 0.25, z0=0)
+  | bevel(top, 0.04, segs=2)
+  | box_uv(scale=0.5)
+  | mat("pedestal", color=(0.76, 0.75, 0.72), roughness=0.82)
+
+# Mechanical gear center piece
+gear_body = gear(18, module=0.055, h=0.22, bore=0.18, z0=0.25)
+  | mat("gear_body", color=(0.66, 0.70, 0.76), metallic=0.90, roughness=0.26)
+
+# Brass collar ring
+accent_ring = cyl(0.28, 0.30, segs=36, z0=0.25)
+  | cut(cyl(0.16, 0.36, segs=36, z0=0.22))
+  | mat("accent_ring", color=(0.86, 0.68, 0.30), metallic=0.92, roughness=0.22)
+
+# Vertex-colored smooth orb (COLOR_0 gradient preserved natively)
+vcolor_orb = sphere(0.32, segs=28, rings=16, at=(-0.78, 0.35, 0.57))
+  | vcolor(low=(0.14, 0.44, 0.92), high=(0.95, 0.34, 0.22), axis=z)
+  | mat("gradient_orb", color=(1.0, 1.0, 1.0), roughness=0.35, metallic=0.05)
+
+# Transmissive glass sculpture (KHR_materials_transmission + KHR_materials_ior)
+glass_dome = cyl(0.30, 0.55, segs=32, z0=0.25)
+  | move(0.78, 0.25, 0)
+  | bevel(top, 0.06, segs=3)
+  | mat("glass_dome", color=(0.82, 0.94, 0.98), roughness=0.04, transmission=0.88, ior=1.52)
+
+# Bare Sculta part with NO mat(...) to verify unassignedParts handling
+bare_pin = cyl(0.06, 0.45, segs=18, z0=0.25) | move(0.0, -0.82, 0)
+
+# GPU-instanced corner studs (EXT_mesh_gpu_instancing)
+_stud = cyl(0.07, 0.14, segs=16, z0=0.25)
+  | mat("accent_ring", color=(0.86, 0.68, 0.30), metallic=0.92, roughness=0.22)
+studs = inst(_stud, at=[(-1.1, -1.1, 0), (1.1, -1.1, 0), (1.1, 1.1, 0), (-1.1, 1.1, 0)], name="corner_stud")
+
+# Sculta 0.5.0 glTF camera & punctual lights
+camera(eye=(2.4, -3.1, 1.9), target=(0.0, 0.0, 0.45), fov=36, name="sculta_hero")
+sun(at=(4.5, -3.5, 6.0), target=(0.0, 0.0, 0.3), color=(1.0, 0.95, 0.86), intensity=2.8, name="sculta_sun")
+light("point", at=(-1.6, -1.4, 1.6), color=(1.0, 0.78, 0.48), intensity=14.0, name="warm_fill")
