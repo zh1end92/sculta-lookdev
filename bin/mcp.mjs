@@ -68,6 +68,7 @@ const TOOLS = [
         width: { type: 'integer', description: 'Image width in pixels (default: 1280)' },
         height: { type: 'integer', description: 'Image height in pixels (default: 900)' },
         mode: { type: 'string', enum: ['pbr', 'raw'], description: 'Material mode (default: pbr)' },
+        resolution: { type: 'string', enum: ['1k', '2k'], description: 'Optional cache resolution override' },
         denoise: { type: 'boolean', description: 'Enable Intel OIDN WebGPU denoiser (default: true)' },
       },
       required: ['recipePath', 'outPath'],
@@ -90,35 +91,62 @@ const TOOLS = [
   },
 ];
 
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+
+class JsonRpcProtocolError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.rpcCode = code;
+  }
+}
+
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
-function requireStringArg(args, key) {
-  if (!args || typeof args !== 'object' || typeof args[key] !== 'string' || !args[key].trim()) {
-    throw new Error(`Missing required string argument: "${key}"`);
+/** Validates tool invocation params directly from `tool.inputSchema` (single source of truth). */
+function validateToolParams(name, args) {
+  if (typeof name !== 'string' || !name) {
+    throw new JsonRpcProtocolError(-32602, 'Invalid params: missing tool "name" string');
   }
+  const tool = TOOL_MAP.get(name);
+  if (!tool) {
+    throw new JsonRpcProtocolError(-32602, `Invalid params: unknown tool "${name}"`);
+  }
+  if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+    throw new JsonRpcProtocolError(-32602, 'Invalid params: "arguments" must be an object');
+  }
+  const actual = args || {};
+  const schema = tool.inputSchema || {};
+  for (const reqKey of schema.required || []) {
+    if (actual[reqKey] === undefined || actual[reqKey] === null || actual[reqKey] === '') {
+      throw new JsonRpcProtocolError(-32602, `Invalid params: missing required argument "${reqKey}"`);
+    }
+  }
+  for (const [key, prop] of Object.entries(schema.properties || {})) {
+    const val = actual[key];
+    if (val === undefined) continue;
+    if (prop.type === 'string' && typeof val !== 'string') {
+      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a string`);
+    }
+    if (prop.type === 'boolean' && typeof val !== 'boolean') {
+      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a boolean`);
+    }
+    if (prop.type === 'integer' && (!Number.isInteger(val) || val <= 0)) {
+      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be a positive integer`);
+    }
+    if (prop.enum && !prop.enum.includes(val)) {
+      throw new JsonRpcProtocolError(-32602, `Invalid params: "${key}" must be one of [${prop.enum.join(', ')}]`);
+    }
+  }
+  return actual;
 }
 
-async function handleToolCall(name, args = {}) {
-  if (typeof name !== 'string' || !name) {
-    throw new Error('Missing required tool name');
-  }
-  if (name === 'lookdev_init') {
-    requireStringArg(args, 'modelPath');
-    return runInit(args);
-  }
-  if (name === 'lookdev_validate') {
-    requireStringArg(args, 'recipePath');
-    return runValidate(args);
-  }
-  if (name === 'lookdev_fetch') {
-    requireStringArg(args, 'recipePath');
-    return runFetch(args);
-  }
+async function executeTool(name, args) {
+  if (name === 'lookdev_init') return runInit(args);
+  if (name === 'lookdev_validate') return runValidate(args);
+  if (name === 'lookdev_fetch') return runFetch(args);
   if (name === 'lookdev_render') {
-    requireStringArg(args, 'recipePath');
-    requireStringArg(args, 'outPath');
     return runRender({
       recipePath: args.recipePath,
       outPath: args.outPath,
@@ -129,15 +157,12 @@ async function handleToolCall(name, args = {}) {
       width: args.width ?? 1280,
       height: args.height ?? 900,
       mode: args.mode || 'pbr',
+      resolution: args.resolution,
       denoise: args.denoise !== false,
     });
   }
-  if (name === 'lookdev_build') {
-    requireStringArg(args, 'recipePath');
-    requireStringArg(args, 'outDir');
-    return runBuild(args);
-  }
-  throw new Error(`Unknown tool: ${name}`);
+  if (name === 'lookdev_build') return runBuild(args);
+  throw new JsonRpcProtocolError(-32602, `Invalid params: unknown tool "${name}"`);
 }
 
 /**
@@ -152,7 +177,7 @@ async function processSingleRequest(req) {
   const hasId = Object.prototype.hasOwnProperty.call(req, 'id');
   const id = hasId ? req.id : undefined;
 
-  if (req.jsonrpc !== undefined && req.jsonrpc !== '2.0') {
+  if (req.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: hasId ? id : null, error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' } };
   }
   if (typeof req.method !== 'string' || !req.method) {
@@ -192,8 +217,22 @@ async function processSingleRequest(req) {
   }
 
   if (method === 'tools/call') {
+    if (!params || typeof params !== 'object' || Array.isArray(params)) {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: expected params object' } };
+    }
+    let validatedArgs;
     try {
-      const data = await handleToolCall(params?.name, params?.arguments || {});
+      validatedArgs = validateToolParams(params.name, params.arguments);
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: err.rpcCode || -32602, message: err.message || 'Invalid params' },
+      };
+    }
+
+    try {
+      const data = await executeTool(params.name, validatedArgs);
       return {
         jsonrpc: '2.0',
         id,

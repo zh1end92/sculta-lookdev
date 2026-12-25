@@ -12,8 +12,20 @@
     "sculta-lookdev-mcp": "./bin/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:gpu": "node test/gpu-smoke.mjs"
   },
+  "files": [
+    "bin/",
+    "lib/",
+    "studio/",
+    "recipes/",
+    "dist/",
+    "examples/",
+    "docs/",
+    "LICENSE",
+    "README.md"
+  ],
   "dependencies": {
     "oidn-webgpu": "^0.7.1",
     "three": "^0.187.0",

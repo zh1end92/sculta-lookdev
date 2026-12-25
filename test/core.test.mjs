@@ -7,15 +7,23 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 import { inspectGlbFile, inspectGlbBuffer } from '../lib/glb-inspect.mjs';
+import { resolveLoadedMeshMaterialKey } from '../lib/constants.mjs';
 import { matchMaterialPreset, generateRecipeFromGlb } from '../lib/material-presets.mjs';
 import { validateRecipe } from '../lib/recipe-validate.mjs';
 import { applyMetricBoxUVs } from '../lib/box-uv.mjs';
 import { verifyMagicBytes, fetchTextureAsset, fetchHdriAsset, resolveRecipeAssets } from '../lib/polyhaven.mjs';
 import { fetchOidnWeights, sha256Hex, WEIGHT_SOURCES } from '../lib/oidn.mjs';
 import { buildStaticBundle } from '../lib/builder.mjs';
-import { toWorkspaceUrlPath, isInsideDir, resolveCacheDir } from '../lib/commands.mjs';
+import { toWorkspaceUrlPath, isInsideDir, resolveCacheDir, runServe } from '../lib/commands.mjs';
+import {
+  getEffectiveResolution,
+  getAssetCacheUrl,
+  getOidnBaseUrl,
+  getOidnProfileForRecipe,
+} from '../lib/cache-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -171,16 +179,30 @@ test('inspectGlbBuffer supports TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN, unnamed
       buffers: [{ byteLength: twoMatPos.byteLength }],
       bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: twoMatPos.byteLength }],
       accessors: [
-        { bufferView: 0, byteOffset: 0, componentType: 5126, count: 3, type: 'VEC3' },
-        { bufferView: 0, byteOffset: 36, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 0, byteOffset: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [2, 2, 0] },
+        { bufferView: 0, byteOffset: 36, componentType: 5126, count: 3, type: 'VEC3', min: [3, 0, 0], max: [5, 2, 0] },
       ],
     },
     Buffer.from(twoMatPos.buffer),
   );
   const twoMatRes = inspectGlbBuffer(twoMatBuf, 'unnamed.glb');
   assert.equal(twoMatRes.materials.length, 2);
-  assert.notEqual(twoMatRes.materials[0].name, twoMatRes.materials[1].name);
+  assert.deepEqual(
+    twoMatRes.materials.map((m) => m.name).sort(),
+    ['material_0', 'material_1'],
+  );
   assert.ok(twoMatRes.materials.every((m) => Math.abs(m.area - 2.0) < 1e-5));
+
+  // Round-trip the EXACT same unnamed-material GLB through real Three.js GLTFLoader:
+  // runtime keys MUST match inspector keys 100% despite GLTFLoader suffixing mesh names
+  const loader = new GLTFLoader();
+  const ab = twoMatBuf.buffer.slice(twoMatBuf.byteOffset, twoMatBuf.byteOffset + twoMatBuf.byteLength);
+  const parsedGltf = await new Promise((resolve, reject) => loader.parse(ab, '', resolve, reject));
+  const runtimeKeys = [];
+  parsedGltf.scene.traverse((obj) => {
+    if (obj.isMesh) runtimeKeys.push(resolveLoadedMeshMaterialKey(obj, parsedGltf.parser));
+  });
+  assert.deepEqual(runtimeKeys.sort(), ['material_0', 'material_1']);
 
   // 5) Draco-compressed GLB rejected explicitly
   const dracoBuf = packGlb({
@@ -210,6 +232,8 @@ test('matchMaterialPreset resolves compound & conflicting material names accurat
     ['window_frame', 'metal'],
     ['windowFrame', 'metal'],
     ['wood_frame', 'wood'],
+    ['wooden_window_frame', 'wood'],
+    ['wooden_ceiling', 'wood'],
     ['concrete_floor', 'concrete'],
     ['stone_floor', 'stone'],
     ['tile_floor', 'tile'],
@@ -222,6 +246,8 @@ test('matchMaterialPreset resolves compound & conflicting material names accurat
     ['window', 'glass'],
     ['truss', 'metal'],
     ['ceramic', 'ceramic_clay'],
+    ['vase', 'ceramic_clay'],
+    ['ceramic_vase', 'ceramic_clay'],
     ['cloth', 'cloth'],
     ['hair', null],
   ];
@@ -258,7 +284,8 @@ test('generateRecipeFromGlb and validateRecipe catch schema errors, non-finite v
       hero: { position: [1, Number.NaN, 3], target: ['0', 0, 0], fov: 200 },
     },
     lights: [
-      { type: 'area', position: [1, 2], intensity: -5 },
+      { type: 'area', position: [1, 2], intensity: -5, decay: 'oops', distance: -1, enabled: 'yes' },
+      { type: 'spot', angleDeg: -50, penumbra: 1.5, radius: -2, visibleToCameraRays: 1 },
       { type: 'rect', position: [0, 3, 0], width: 0, height: -2 },
     ],
     materials: { typo_wall_name: { tint: [1, 1, 1] } },
@@ -271,7 +298,14 @@ test('generateRecipeFromGlb and validateRecipe catch schema errors, non-finite v
   assert.ok(badRes.errors.some((e) => e.includes('target') && e.includes('3 finite numbers')));
   assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('invalid type')));
   assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('intensity')));
-  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('width')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('decay')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('distance')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[0]') && e.includes('enabled')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('angleDeg')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('penumbra')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('radius')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[1]') && e.includes('visibleToCameraRays')));
+  assert.ok(badRes.errors.some((e) => e.includes('lights[2]') && e.includes('width')));
   assert.ok(badRes.unusedInRecipe.includes('typo_wall_name'));
 });
 
@@ -404,6 +438,35 @@ test('workspace URL path resolution rejects out-of-root and cross-drive Windows 
   assert.equal(resolveCacheDir(root, undefined), path.join(root, 'cache'));
   assert.equal(resolveCacheDir(root, '2k'), path.join(root, 'cache'));
   assert.equal(resolveCacheDir(root, '1k'), path.join(root, 'cache-1k'));
+  assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, undefined), '1k');
+  assert.equal(getEffectiveResolution({ defaultTextureResolution: '1k' }, '2k'), '2k');
+  assert.equal(getAssetCacheUrl('1k'), '/sculta-lookdev/cache-1k');
+  assert.equal(getOidnBaseUrl(), '/sculta-lookdev/cache');
+  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.small.file } }), 'small');
+  assert.equal(getOidnProfileForRecipe({ render: { oidnWeights: WEIGHT_SOURCES.balanced.file } }), 'balanced');
+});
+
+test('serve --res 1k separates texture cacheBase from oidnBase so OIDN weights never 404', async () => {
+  const { server, studioUrl, resolution } = await runServe({
+    recipePath: path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json'),
+    port: 0,
+    resolution: '1k',
+  });
+  try {
+    assert.equal(resolution, '1k');
+    const parsed = new URL(studioUrl, 'http://127.0.0.1');
+    assert.equal(parsed.searchParams.get('cacheBase'), '/sculta-lookdev/cache-1k');
+    assert.equal(parsed.searchParams.get('oidnBase'), '/sculta-lookdev/cache');
+
+    const { port } = server.address();
+    const oidnPath = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file);
+    if (fs.existsSync(oidnPath)) {
+      const r = await fetch(`http://127.0.0.1:${port}${parsed.searchParams.get('oidnBase')}/oidn/${WEIGHT_SOURCES.balanced.file}`);
+      assert.equal(r.status, 200);
+    }
+  } finally {
+    server.close();
+  }
 });
 
 test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-end', async () => {
@@ -468,6 +531,32 @@ test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-e
 
     const localOidn = path.join(PKG_ROOT, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file);
     if (fs.existsSync(localOidn)) {
+      // 2a) True Poly Haven 1K offline buildStaticBundle SUCCESS path (with staged 1K textures + HDRI + OIDN)
+      await fsp.mkdir(path.join(tmpRoot, 'cache', 'oidn'), { recursive: true });
+      await fsp.copyFile(localOidn, path.join(tmpRoot, 'cache', 'oidn', WEIGHT_SOURCES.balanced.file));
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fsp.symlink(path.join(PKG_ROOT, 'lib'), path.join(tmpRoot, 'lib'), linkType);
+      await fsp.symlink(path.join(PKG_ROOT, 'node_modules'), path.join(tmpRoot, 'node_modules'), linkType);
+
+      const phOut = path.join(tmpRoot, 'deploy-ph-1k');
+      const phStats = await buildStaticBundle({
+        pkgRoot: tmpRoot,
+        workspaceRoot: tmpRoot,
+        recipePath,
+        outDir: phOut,
+        resolution: '1k',
+        offline: true,
+      });
+      assert.equal(phStats.textureCount, 1);
+      assert.equal(phStats.hdriCount, 1);
+      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'textures', 'demo_wall', 'diffuse.jpg')));
+      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'hdris', 'demo_sky', 'demo_sky_1k.hdr')));
+      assert.ok(fs.existsSync(path.join(phOut, 'assets', 'oidn', WEIGHT_SOURCES.balanced.file)));
+      assert.ok(fs.existsSync(path.join(phOut, 'lib', 'progress-ui.mjs')));
+      const portableIndex = JSON.parse(await fsp.readFile(path.join(phOut, 'assets', 'resolved-assets.json'), 'utf8'));
+      assert.deepEqual(Object.keys(portableIndex).sort(), ['hdris', 'textures']);
+
+      // 2b) Pure procedural offline buildStaticBundle
       const procOut = path.join(tmpRoot, 'deploy-proc');
       const procRecipePath = path.join(tmpRoot, 'proc.json');
       const inspected = await inspectGlbFile(glbPath);
@@ -485,9 +574,12 @@ test('offline Poly Haven 1K cache resolution and buildStaticBundle work end-to-e
       assert.ok(stats.fileCount > 100);
       assert.equal(stats.textureCount, 0);
       assert.ok(fs.existsSync(path.join(procOut, 'lib', 'constants.mjs')));
+      assert.ok(fs.existsSync(path.join(procOut, 'lib', 'progress-ui.mjs')));
       assert.ok(fs.existsSync(path.join(procOut, 'assets', 'oidn', WEIGHT_SOURCES.balanced.file)));
     }
   } finally {
+    await fsp.unlink(path.join(tmpRoot, 'lib')).catch(() => {});
+    await fsp.unlink(path.join(tmpRoot, 'node_modules')).catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
@@ -548,10 +640,11 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
     // 1) Protocol version negotiation (2025-06-18 and 2024-11-05)
     sendJson({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     sendJson({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
-    // 2) Malformed / null / empty batch must NOT crash the server
+    // 2) Malformed / null / missing jsonrpc / empty batch must NOT crash the server
     sendRaw('null');
     sendRaw('{broken');
     sendRaw('[]');
+    sendJson({ id: 3, method: 'ping' }); // missing jsonrpc: "2.0" -> -32600
     // 3) Notification without id MUST produce zero responses, followed by a batch request
     sendJson({ jsonrpc: '2.0', method: 'tools/list' });
     sendJson([
@@ -559,7 +652,7 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
       { jsonrpc: '2.0', method: 'tools/list' },
       { jsonrpc: '2.0', id: 11, method: 'tools/list' },
     ]);
-    await waitCount(6);
+    await waitCount(7);
     assert.equal(exitedEarly, false);
 
     assert.equal(messages[0].result.protocolVersion, '2025-06-18');
@@ -567,21 +660,22 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
     assert.equal(messages[2].error.code, -32600); // null -> Invalid Request
     assert.equal(messages[3].error.code, -32700); // parse error
     assert.equal(messages[4].error.code, -32600); // empty batch -> Invalid Request
-    assert.ok(Array.isArray(messages[5]));
-    assert.equal(messages[5].length, 2); // notification suppressed inside batch
-    assert.equal(messages[5][0].id, 10);
-    assert.equal(messages[5][1].id, 11);
+    assert.equal(messages[5].error.code, -32600); // missing jsonrpc -> Invalid Request
+    assert.ok(Array.isArray(messages[6]));
+    assert.equal(messages[6].length, 2); // notification suppressed inside batch
+    assert.equal(messages[6][0].id, 10);
+    assert.equal(messages[6][1].id, 11);
 
-    // 4) Exercise all 5 tools (init, validate, fetch error, build error, render missing arg)
+    // 4) Exercise tool calls: success, execution errors (isError: true), and protocol errors (-32602)
     sendJson({
       jsonrpc: '2.0',
       id: 20,
       method: 'tools/call',
       params: { name: 'lookdev_init', arguments: { modelPath: glbPath, outPath: recipeOut, root: tmpRoot, source: 'procedural' } },
     });
-    await waitCount(7);
-    const initData = JSON.parse(messages[6].result.content[0].text);
-    assert.equal(messages[6].result.isError, false);
+    await waitCount(8);
+    const initData = JSON.parse(messages[7].result.content[0].text);
+    assert.equal(messages[7].result.isError, false);
     assert.equal(initData.ok, true);
     assert.ok(initData.unmatched.some((u) => u.name === 'hair'));
 
@@ -607,15 +701,28 @@ test('MCP stdio server handles version negotiation, null/malformed/batch/notific
       jsonrpc: '2.0',
       id: 24,
       method: 'tools/call',
-      params: { name: 'lookdev_render', arguments: { recipePath: recipeOut } }, // missing outPath
+      params: { name: 'lookdev_render', arguments: { recipePath: recipeOut } }, // missing required outPath -> -32602
     });
-    await waitCount(11);
+    sendJson({
+      jsonrpc: '2.0',
+      id: 25,
+      method: 'tools/call',
+      params: { name: 'nonexistent_tool', arguments: {} }, // unknown tool -> -32602
+    });
+    sendJson({
+      jsonrpc: '2.0',
+      id: 26,
+      method: 'tools/call',
+      params: { name: 'lookdev_render', arguments: { recipePath: recipeOut, outPath: path.join(tmpRoot, 'a.png'), samples: 'bad' } }, // wrong type -> -32602
+    });
+    await waitCount(14);
 
-    assert.equal(messages[7].result.isError, false); // validate
-    assert.equal(messages[8].result.isError, true); // offline fetch missing asset
-    assert.equal(messages[9].result.isError, true); // offline build missing asset
-    assert.equal(messages[10].result.isError, true); // render missing required outPath
-    assert.match(messages[10].result.content[0].text, /outPath/);
+    assert.equal(messages[8].result.isError, false); // validate success
+    assert.equal(messages[9].result.isError, true); // execution error: offline fetch missing asset
+    assert.equal(messages[10].result.isError, true); // execution error: offline build missing asset
+    assert.equal(messages[11].error.code, -32602); // protocol error: missing outPath
+    assert.equal(messages[12].error.code, -32602); // protocol error: unknown tool
+    assert.equal(messages[13].error.code, -32602); // protocol error: samples wrong type
   } finally {
     child.kill();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

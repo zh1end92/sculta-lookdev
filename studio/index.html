@@ -113,11 +113,12 @@
 <script type="module">
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { ScultaLookdevStudio } from '/sculta-lookdev/lib/lookdev-engine.mjs';
-import { formatProgressEvent } from '/sculta-lookdev/lib/constants.mjs';
+import { formatProgressEvent } from '/sculta-lookdev/lib/progress-ui.mjs';
 
 const qs = new URLSearchParams(location.search);
 const recipeUrl = qs.get('recipe') || '/sculta-lookdev/recipes/nobita.lookdev.json';
 const cacheBaseUrl = qs.get('cacheBase') || '/sculta-lookdev/cache';
+const oidnBaseUrl = qs.get('oidnBase') || '/sculta-lookdev/cache';
 const headless = qs.get('headless') === '1';
 const saveId = qs.get('saveId') || '';
 const envParam = qs.get('env') || undefined;
@@ -176,6 +177,7 @@ try {
     canvasContainer: document.getElementById('stage'),
     recipeUrl,
     cacheBaseUrl,
+    oidnBaseUrl,
     onStatus: (text) => {
       statusMsg.textContent = text;
       stageLabel.textContent = text;

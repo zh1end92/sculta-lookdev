@@ -33,6 +33,9 @@ npm install --legacy-peer-deps
 # 2. Run unit tests (no GPU or network required)
 npm test
 
+# (Optional) Run real-GPU end-to-end WebGPU smoke tests (requires WebGPU Chrome/Edge & cached OIDN)
+npm run test:gpu
+
 # 3. Auto-generate a recipe for a .glb model (reports matched & unmatched materials)
 node bin/cli.mjs init dist/stage.glb --source procedural --out recipes/stage.draft.json
 
