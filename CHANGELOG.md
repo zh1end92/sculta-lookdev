@@ -2,6 +2,24 @@
 
 All notable changes to `sculta-lookdev` are documented in this file.
 
+## [1.2.1] - 2026-12-26
+
+### Input Hardening, Preflight Validation & Cache Override
+- **Prototype-safe registries and own-property lookups (`lib/core/constants.mjs`, `lib/core/presets.mjs`, `lib/core/views.mjs`, `lib/core/recipe.mjs`, `lib/engine/studio-engine.mjs`)**:
+  - Switched `MATERIAL_PRESETS`, `ENVIRONMENT_PRESETS`, `QUALITY_PRESETS`, `VIEW_PRESET_ALIASES`, and `STANDARD_VIEW_SPECS` to null-prototype frozen maps and routed all user-key lookups through shared `hasOwn` / `ownGet` helpers, preventing `Object.prototype` keys (`toString`, `constructor`, `valueOf`, `hasOwnProperty`, `__proto__`) from bypassing preset/environment/quality/view/camera validation.
+- **Pre-fetch batch argument validation (`lib/runtime/workflows.mjs`)**:
+  - Moved multi-view / turntable / contact-sheet validation (`resolveBatchRenderPlan`) into a `beforeAssetFetch` preflight inside `prepareSession` so invalid batch arguments fail immediately with `ERR_INVALID_ARGS` before any cache lookup or network download occurs.
+- **Unified local-model contract, port bounds & non-cascading missing-model errors (`lib/core/recipe.mjs`, `lib/runtime/workflows.mjs`, `bin/cli.mjs`)**:
+  - Rejected remote `http(s)://` `recipe.model` URLs consistently in both `validate` and `render` with `ERR_INVALID_RECIPE`.
+  - Suppressed misleading cascading `defaultCamera` membership errors when the model file itself cannot be read.
+  - Enforced `1..65535` port range validation on `serve --port` (`ERR_INVALID_ARGS`).
+  - Emitted clean relative `model` paths (without leading `/`) in `init` output while keeping full backward compatibility with leading-slash recipes.
+- **`SCULTA_CACHE_DIR` override & single-source version metadata (`lib/core/version.mjs`, `lib/core/cache.mjs`, `lib/runtime/server.mjs`, `lib/core/oidn.mjs`, `lib/core/polyhaven.mjs`, `lib/runtime/mcp-server.mjs`, `bin/cli.mjs`)**:
+  - Added `SCULTA_CACHE_DIR` environment variable support for storing and serving OIDN / Poly Haven caches outside read-only package directories.
+  - Consolidated `PKG_VERSION` and `USER_AGENT` into `lib/core/version.mjs` (read once from `package.json`).
+- **Expanded verification**:
+  - Added Test 16 in `test/core.test.mjs` (16/16 deterministic tests covering prototype keys, pre-fetch batch validation, remote URL rejection, port bounds, `SCULTA_CACHE_DIR` HTTP confinement, and a legacy Sculta `0.4.x` GLB fixture) and Case 8/8 (`--turntable 4 --contact-sheet`) in `test/gpu-smoke.mjs`.
+
 ## [1.2.0] - 2026-12-26
 
 ### Official-SDK MCP Server & Single-Session Multi-View / Turntable Batch Rendering

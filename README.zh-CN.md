@@ -35,8 +35,8 @@
 在克隆后的 `sculta-lookdev` 目录内执行（仓库内置 3 个 Sculta 示例模型：由 Sculta `0.5.0` 编译的 `dist/showcase050.glb`、以及 `dist/nobita.glb` 和 `dist/stage.glb`）：
 
 ```bash
-# 1. 安装依赖
-npm install --legacy-peer-deps
+# 1. 安装依赖（按锁文件精确复现安装）
+npm ci --legacy-peer-deps
 
 # 2. 运行确定性单元测试与契约测试（无需显卡与网络，0 跳过）
 npm test
@@ -76,7 +76,7 @@ node bin/cli.mjs render recipes/nobita.lookdev.json --camera hero --env afternoo
 # 10. 启动交互式 WebGPU 摄影棚（同时支持 .glb 与 .json 配方；支持 --json 和 --no-denoise）
 node bin/cli.mjs serve dist/showcase050.glb --port 8788
 
-# 11. 运行 7/7 真实显卡端到端冒烟测试（需要 WebGPU 浏览器及第 8 步预热好的 1K 缓存）
+# 11. 运行 8/8 真实显卡端到端冒烟测试（需要 WebGPU 浏览器及第 8 步预热好的 1K 缓存）
 npm run test:gpu
 ```
 
@@ -112,7 +112,8 @@ bin/cli.mjs                  # 薄命令行入口 + 统一 --json 返回包装�
 bin/mcp.mjs                  # 官方 SDK stdio MCP 服务端极薄启动入口（sculta-lookdev-mcp）
 lib/
 ├── core/                    # 领域逻辑、配方校验与带校验缓存拉取（无 HTTP 服务、无子进程、无浏览器依赖）
-│   ├── constants.mjs        # Node 与浏览器共享的零依赖纯常量（UV 模式、背景样式、标准视角、材质白名单）
+│   ├── constants.mjs        # Node 与浏览器共享的零依赖纯常量与原型安全查表辅助函数
+│   ├── version.mjs          # 单一来源的版本号与 HTTP User-Agent
 │   ├── errors.mjs           # LookdevError 与固定 ERR_* / WARN_* 编码表
 │   ├── sculta-glb.mjs       # Sculta 0.5.0 GLB 契约解析器（材质、UV、顶点色、相机、灯光、实例）
 │   ├── presets.mjs          # 28 个显式材质预设、10 个环境预设（含棚拍柔光箱）、画质档位
@@ -141,11 +142,11 @@ SKILL.md                     # 面向 AI Agent 的精简调用指南
 ## 已知限制
 
 - **Sculta 原生玻璃与体积玻璃预设的区别**：Sculta `0.5.0` 导出 `KHR_materials_transmission` 和 `ior` 时不包含 `KHR_materials_volume`（厚度），所以未覆盖的原生透明件会按 glTF 规范以薄壳方式渲染（且 `transmission < 1.0` 时剩余比例会叠加漫反射底色，观感偏淡蓝/轻雾）。需要清澈的实体折射玻璃时，可通过 `--mat <材质名>=glass` 覆盖（`transmission=0.98`、`thickness=0.12`、`ior=1.52`、`roughness=0.02`）。
-- **GPU 回归在本地执行，不在托管 CI 中运行**：`.github/workflows/ci.yml` 在无显卡的 Ubuntu/Windows × Node 20/22/24 环境下运行全部 15 项单元、命令行契约与官方 SDK MCP 协议测试（`npm test`）及基础命令冒烟；真实显卡回归（`npm run test:gpu`，7/7 用例含体积玻璃、内嵌 PNG 贴图 + `EXT_mesh_gpu_instancing` 像素校验、OIDN 降噪回退、离线 1K 大雄家渲染、`showcase050.studio.json` 棚拍柔光+无影棚+曲面贴图渲染，以及同窗口 4 视角连拍加 2×2 拼图校验）需在有 WebGPU 的桌面机上执行。
+- **GPU 回归在本地执行，不在托管 CI 中运行**：`.github/workflows/ci.yml` 在无显卡的 Ubuntu/Windows × Node 20/22/24 环境下运行全部 16 项单元、命令行契约与官方 SDK MCP 协议测试（`npm test`）及基础命令冒烟；真实显卡回归（`npm run test:gpu`，8/8 用例含体积玻璃、内嵌 PNG 贴图 + `EXT_mesh_gpu_instancing` 像素校验、OIDN 降噪回退、离线 1K 大雄家渲染、`showcase050.studio.json` 棚拍柔光+无影棚+曲面贴图渲染、同窗口 4 视角连拍加 2×2 拼图，以及 4 步 360° 转台连拍校验）需在有 WebGPU 的桌面机上执行。
 - **高分辨率或集成显卡渲染超时**：默认单次渲染超时为 `180s`；在集成显卡上跑 `--quality high`（`1920×1080 @ 64 spp`）或批量出图时，建议显式传入 `--timeout 420`（或更高）。
-- **缓存目录位置**：下载的 OIDN 权重与 Poly Haven 素材默认存放在 `<包目录>/cache/`（项目内安装时位于 `node_modules/sculta-lookdev/cache/`）。`v1.0.0` 暂不支持只读全局安装目录，计划在 `v1.0.1` 增加 `SCULTA_CACHE_DIR` 环境变量覆盖。
+- **缓存目录位置**：下载的 OIDN 权重与 Poly Haven 素材默认存放在 `<包目录>/cache/`（项目内安装时位于 `node_modules/sculta-lookdev/cache/`）。若安装在只读全局目录或需要共享缓存，可通过环境变量 `SCULTA_CACHE_DIR=<可写目录>` 重定向，命令行缓存读写与本地摄影棚静态服务会自动保持一致。
 - **配方环境字段互斥**：配方中只能二选一使用简写 `"environment": "<预设>"` **或** 多环境映射 `"environments": { ... }`，同时声明会报 `ERR_INVALID_RECIPE`。
-- **未在 `test:gpu` 中真机演练的范围**：`--res 4k` 下载与 Sculta `0.4.x` 旧格式目前由单元测试与契约测试覆盖，未放入 `test:gpu`。
+- **未在 `test:gpu` 中真机演练的范围**：`--res 4k` 下载与 Sculta `0.4.x` 旧格式目前由确定性单元测试与契约测试（`test/core.test.mjs`）覆盖，未放入 `test:gpu`。
 
 ## 边界与后续可选规划
 

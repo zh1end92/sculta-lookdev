@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { ERROR_CODES, LookdevError, formatSuccessJson, formatErrorJson } from '../lib/core/errors.mjs';
+import { PKG_VERSION } from '../lib/core/version.mjs';
 import {
   runInspect,
   runPresets,
@@ -83,8 +84,17 @@ function parsePositiveInt(val, flagName) {
   return n;
 }
 
+function parsePort(val) {
+  const n = parsePositiveInt(val, 'port');
+  if (n === undefined) return 8788;
+  if (n > 65535) {
+    throw new LookdevError(ERROR_CODES.INVALID_ARGS, `Flag --port must be an integer between 1 and 65535 (got "${val}").`);
+  }
+  return n;
+}
+
 function printHelp() {
-  console.log(`sculta-lookdev v1.2 — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
+  console.log(`sculta-lookdev v${PKG_VERSION} — Photorealistic PBR & WebGPU Path-Tracing Preview for Sculta 0.5.0
 
 Usage:
   sculta-lookdev inspect  <model.glb>                 [--json]
@@ -268,7 +278,7 @@ async function main() {
     const res = await runServe({
       inputPath: requireTarget(cmd, target),
       root: flags.root,
-      port: parsePositiveInt(flags.port, 'port') || 8788,
+      port: parsePort(flags.port),
       envKey: flags.env || '',
       camKey: flags.camera || '',
       backdrop: flags.backdrop,

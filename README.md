@@ -35,8 +35,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full list of changes.
 Run inside the cloned `sculta-lookdev` directory (includes 3 sample Sculta models: `dist/showcase050.glb` compiled from `examples/showcase050.sculta`, `dist/nobita.glb`, and `dist/stage.glb`):
 
 ```bash
-# 1. Install dependencies
-npm install --legacy-peer-deps
+# 1. Install dependencies (reproducible lockfile install)
+npm ci --legacy-peer-deps
 
 # 2. Run deterministic unit & contract tests (no GPU or network required, 0 skipped cases)
 npm test
@@ -76,7 +76,7 @@ node bin/cli.mjs render recipes/nobita.lookdev.json --camera hero --env afternoo
 # 10. Launch interactive WebGPU studio viewport (accepts either .glb or .json recipe; supports --json and --no-denoise)
 node bin/cli.mjs serve dist/showcase050.glb --port 8788
 
-# 11. Run strict 7/7 real-GPU WebGPU end-to-end smoke tests (requires WebGPU Chrome/Edge + step 8 cache)
+# 11. Run strict 8/8 real-GPU WebGPU end-to-end smoke tests (requires WebGPU Chrome/Edge + step 8 cache)
 npm run test:gpu
 ```
 
@@ -112,7 +112,8 @@ bin/cli.mjs                  # Thin CLI parser + unified --json envelope & exit 
 bin/mcp.mjs                  # Thin stdio entrypoint for official-SDK MCP server (`sculta-lookdev-mcp`)
 lib/
 ├── core/                    # Domain logic, schema validation & verified cache fetchers (zero HTTP server / browser / child_process)
-│   ├── constants.mjs        # Shared zero-dependency enums (UV modes, backdrop styles, standard views, material whitelist)
+│   ├── constants.mjs        # Shared zero-dependency enums & prototype-safe own-property helpers
+│   ├── version.mjs          # Single-source package version & HTTP User-Agent
 │   ├── errors.mjs           # LookdevError + fixed ERR_* / WARN_* catalog
 │   ├── sculta-glb.mjs       # Strict Sculta 0.5.0 GLB contract reader (materials, UV, vcolor, cameras, lights, instancing)
 │   ├── presets.mjs          # 28 explicit material presets, 10 environments (incl. studio softboxes), quality tiers
@@ -141,11 +142,11 @@ SKILL.md                     # Concise AI Agent calling guide
 ## Known limitations
 
 - **Native glTF glass transmission vs volumetric glass**: Sculta `0.5.0` exports `KHR_materials_transmission` and `KHR_materials_ior` without `KHR_materials_volume` (`thickness`), so unmodified Sculta transmissive parts render as glTF-spec thin-wall glass (and values below `1.0`, such as `transmission=0.88`, blend `1 - transmission` diffuse color as a faint tint/haze). For crystal-clear solid optical refraction, override the part with `--mat <name>=glass` (uses `transmission=0.98`, `thickness=0.12`, `ior=1.52`, `roughness=0.02`).
-- **GPU verification runs locally, not in hosted CI**: `.github/workflows/ci.yml` executes all 15 deterministic unit, CLI contract & official-SDK MCP tests (`npm test`) plus CLI quickstart smoke checks across Ubuntu/Windows × Node 20/22/24 without a GPU. Real WebGPU rendering regression (`npm run test:gpu`, 7/7 checks including `showcase050.glb`, volumetric `glass`, embedded PNG `baseColorTexture` + `EXT_mesh_gpu_instancing` pixel check, OIDN fallback, offline Poly Haven 1K, `showcase050.studio.json` softbox + cyclorama + curved UVs, and single-session 4-view + 2×2 contact sheet batch rendering) must be run on a WebGPU-capable desktop machine before release.
+- **GPU verification runs locally, not in hosted CI**: `.github/workflows/ci.yml` executes all 16 deterministic unit, CLI contract & official-SDK MCP tests (`npm test`) plus CLI quickstart smoke checks across Ubuntu/Windows × Node 20/22/24 without a GPU. Real WebGPU rendering regression (`npm run test:gpu`, 8/8 checks including `showcase050.glb`, volumetric `glass`, embedded PNG `baseColorTexture` + `EXT_mesh_gpu_instancing` pixel check, OIDN fallback, offline Poly Haven 1K, `showcase050.studio.json` softbox + cyclorama + curved UVs, single-session 4-view + 2×2 contact sheet, and 4-step 360° turntable batch rendering) must be run on a WebGPU-capable desktop machine before release.
 - **Render timeout on high resolutions / integrated GPUs**: Default render timeout is `180s`; for `--quality high` (`1920×1080 @ 64 spp`) or batch renders on integrated GPUs, pass `--timeout 420` (or higher).
-- **Cache directory location**: Downloaded OIDN weights and Poly Haven maps are stored under `<package>/cache/` (for example `node_modules/sculta-lookdev/cache/` when installed into a project). Read-only global installations are not yet supported in v1.0.0; an explicit `SCULTA_CACHE_DIR` override is planned for v1.0.1.
+- **Cache directory location**: Downloaded OIDN weights and Poly Haven maps are stored under `<package>/cache/` by default (for example `node_modules/sculta-lookdev/cache/` when installed into a project). For read-only or shared global installs, set `SCULTA_CACHE_DIR=/path/to/writable/cache` to redirect both CLI caching and local studio HTTP serving.
 - **Recipe environment declaration**: Use either shorthand `"environment": "<preset>"` **or** multi-environment `"environments": { ... }` (mutually exclusive — specifying both fails validation with `ERR_INVALID_RECIPE`).
-- **Not exercised in `test:gpu`**: `--res 4k` Poly Haven downloads and legacy Sculta `0.4.x` exports are covered by unit/contract tests rather than `test:gpu`.
+- **Not exercised in `test:gpu`**: `--res 4k` Poly Haven downloads and legacy Sculta `0.4.x` exports are covered by deterministic unit/contract tests (`test/core.test.mjs`) rather than `test:gpu`.
 
 ## Boundaries & Future Optional Roadmap
 

@@ -11,10 +11,12 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 import { ERROR_CODES, WARNING_CODES, LookdevError } from '../lib/core/errors.mjs';
+import { PKG_VERSION, USER_AGENT } from '../lib/core/version.mjs';
 import { sha256Hex } from '../lib/core/hash.mjs';
 import {
   DEFAULT_RESOLUTION,
   OIDN_WEIGHT_FILE,
+  getCacheRoot,
   getEffectiveResolution,
   getOidnWeightPath,
   getOidnWeightUrl,
@@ -30,6 +32,7 @@ import {
   QUALITY_PRESETS,
   normalizeMaterialSource,
   resolveMaterialPreset,
+  resolveEnvironmentPreset,
 } from '../lib/core/presets.mjs';
 import {
   VALID_UV_MODES,
@@ -1682,5 +1685,207 @@ test('15. v1.2.0 Official-SDK MCP server: tool schemas, protocol errors, workflo
     assert.ok(parsed.data.totalTriangles > 0);
   } finally {
     await stdioClient.close();
+  }
+});
+
+test('16. v1.2.1 Hardening: prototype-key immunity, pre-fetch batch validation, remote URL rejection, port bounds, SCULTA_CACHE_DIR & 0.4.x fixture', async () => {
+  const protoKeys = ['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__'];
+  const sampleInspection = await inspectScultaGlbFile(path.join(PKG_ROOT, 'dist', 'stage.glb'));
+  const bbox = sampleInspection.bbox;
+
+  // 16a. P1: Null-prototype registries & own-property lookups reject Object.prototype keys everywhere
+  assert.equal(Object.getPrototypeOf(MATERIAL_PRESETS), null);
+  assert.equal(Object.getPrototypeOf(ENVIRONMENT_PRESETS), null);
+  assert.equal(Object.getPrototypeOf(QUALITY_PRESETS), null);
+
+  for (const key of protoKeys) {
+    assert.throws(() => parseInlineMaterials(`gear=${key}`), (err) => err.code === ERROR_CODES.UNKNOWN_PRESET);
+    assert.throws(() => resolveMaterialPreset(key), (err) => err.code === ERROR_CODES.UNKNOWN_PRESET);
+    assert.throws(() => resolveEnvironmentPreset(key), (err) => err.code === ERROR_CODES.UNKNOWN_PRESET);
+
+    const vMat = validateRecipe({ model: 'dist/stage.glb', materials: { gear: { preset: key } } });
+    assert.equal(vMat.valid, false, `Expected validateRecipe to reject material preset "${key}"`);
+    const vEnv = validateRecipe({ model: 'dist/stage.glb', environment: key });
+    assert.equal(vEnv.valid, false, `Expected validateRecipe to reject environment "${key}"`);
+    const vCam = validateRecipe({ model: 'dist/stage.glb', cameras: { hero: { position: [1, 1, 1], target: [0, 0, 0] } }, defaultCamera: key });
+    assert.equal(vCam.valid, false, `Expected validateRecipe to reject defaultCamera "${key}"`);
+
+    assert.throws(
+      () => buildSessionRecipe({ inspection: sampleInspection, modelUrl: '/dist/stage.glb', quality: key }),
+      (err) => err.code === ERROR_CODES.INVALID_ARGS,
+    );
+    assert.throws(
+      () => buildSessionRecipe({ inspection: sampleInspection, modelUrl: '/dist/stage.glb', envKey: key }),
+      (err) => err.code === ERROR_CODES.INVALID_ARGS,
+    );
+    assert.throws(
+      () => buildSessionRecipe({ inspection: sampleInspection, modelUrl: '/dist/stage.glb', camKey: key }),
+      (err) => err.code === ERROR_CODES.INVALID_ARGS,
+    );
+    assert.throws(
+      () => resolveBatchRenderPlan({ views: key, sessionRecipe: { cameras: {} }, bbox, baseCamKey: 'hero' }),
+      (err) => err.code === ERROR_CODES.INVALID_ARGS,
+    );
+  }
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sculta-lookdev-v121-'));
+  const runCli = async (args, envExtra = {}) => {
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, ...args], {
+        cwd: PKG_ROOT,
+        env: { ...process.env, ...envExtra },
+      });
+      return { code: 0, stdout, json: stdout.trim().startsWith('{') ? JSON.parse(stdout) : null };
+    } catch (err) {
+      const out = err.stdout || '';
+      return { code: err.code || 1, stdout: out, json: out.trim().startsWith('{') ? JSON.parse(out) : null };
+    }
+  };
+
+  try {
+    // CLI end-to-end prototype key checks (must fail immediately with zero file written and zero browser hang)
+    const protoInitOut = path.join(tmpDir, 'should_not_exist.json');
+    const badInitMat = await runCli(['init', 'dist/stage.glb', '--mat', 'gear=toString', '--out', protoInitOut, '--json']);
+    assert.notEqual(badInitMat.code, 0);
+    assert.equal(badInitMat.json.error.code, ERROR_CODES.UNKNOWN_PRESET);
+    assert.equal(fs.existsSync(protoInitOut), false);
+
+    const badInitEnv = await runCli(['init', 'dist/stage.glb', '--env', 'valueOf', '--out', protoInitOut, '--json']);
+    assert.notEqual(badInitEnv.code, 0);
+    assert.equal(badInitEnv.json.error.code, ERROR_CODES.UNKNOWN_PRESET);
+    assert.equal(fs.existsSync(protoInitOut), false);
+
+    for (const badArgs of [
+      ['render', 'dist/stage.glb', '--env', 'toString', '--no-denoise', '--offline', '--json'],
+      ['render', 'dist/stage.glb', '--camera', 'toString', '--no-denoise', '--offline', '--json'],
+      ['render', 'dist/stage.glb', '--views', 'constructor', '--no-denoise', '--offline', '--json'],
+      ['render', 'dist/stage.glb', '--quality', 'toString', '--no-denoise', '--offline', '--json'],
+    ]) {
+      const r = await runCli(badArgs);
+      assert.notEqual(r.code, 0, `Expected failure for ${badArgs.join(' ')}`);
+      assert.equal(r.json.error.code, ERROR_CODES.INVALID_ARGS, `Wrong error code for ${badArgs.join(' ')}: ${JSON.stringify(r.json)}`);
+    }
+
+    // 16b. P2: Batch render flags validate BEFORE asset fetch / cache check (empty SCULTA_CACHE_DIR + --offline)
+    const emptyCacheDir = path.join(tmpDir, 'empty-cache');
+    const badViewsOffline = await runCli(
+      ['render', 'recipes/nobita.lookdev.json', '--views', 'bogus', '--offline', '--json'],
+      { SCULTA_CACHE_DIR: emptyCacheDir },
+    );
+    assert.notEqual(badViewsOffline.code, 0);
+    assert.equal(badViewsOffline.json.error.code, ERROR_CODES.INVALID_ARGS);
+    assert.equal(fs.existsSync(emptyCacheDir), false, 'Invalid --views must fail before touching cache directory');
+
+    const badSheetOffline = await runCli(
+      ['render', 'recipes/nobita.lookdev.json', '--contact-sheet', '--offline', '--json'],
+      { SCULTA_CACHE_DIR: emptyCacheDir },
+    );
+    assert.notEqual(badSheetOffline.code, 0);
+    assert.equal(badSheetOffline.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+    // 16c. P3: Remote HTTP(S) model URLs are rejected consistently by validate AND render
+    const httpRecipe = path.join(tmpDir, 'remote_model.json');
+    await fsp.writeFile(httpRecipe, JSON.stringify({ model: 'https://example.com/model.glb' }), 'utf8');
+    const httpVal = await runCli(['validate', httpRecipe, '--offline', '--json']);
+    assert.notEqual(httpVal.code, 0);
+    assert.equal(httpVal.json.error.code, ERROR_CODES.INVALID_RECIPE);
+
+    const httpRender = await runCli(['render', httpRecipe, '--no-denoise', '--offline', '--json']);
+    assert.notEqual(httpRender.code, 0);
+    assert.equal(httpRender.json.error.code, ERROR_CODES.INVALID_RECIPE);
+
+    // 16d. P4: Missing model file does NOT cascade a spurious defaultCamera error; invalid --port returns ERR_INVALID_ARGS
+    const missingModelRecipe = path.join(tmpDir, 'missing_model.json');
+    await fsp.writeFile(
+      missingModelRecipe,
+      JSON.stringify({ model: 'dist/does_not_exist.glb', defaultCamera: 'sculta_hero' }),
+      'utf8',
+    );
+    const missingVal = await runCli(['validate', missingModelRecipe, '--root', PKG_ROOT, '--json']);
+    assert.notEqual(missingVal.code, 0);
+    assert.equal(missingVal.json.data.errors.length, 1, `Expected only FILE_NOT_FOUND, got: ${JSON.stringify(missingVal.json.data.errors)}`);
+    assert.equal(missingVal.json.data.errors[0].code, ERROR_CODES.FILE_NOT_FOUND);
+
+    const badPort = await runCli(['serve', 'dist/stage.glb', '--port', '99999', '--no-denoise', '--offline', '--json']);
+    assert.notEqual(badPort.code, 0);
+    assert.equal(badPort.json.error.code, ERROR_CODES.INVALID_ARGS);
+
+    // 16e. P6: SCULTA_CACHE_DIR override + HTTP serving confinement, clean relative `init` model path, 0.4.x fixture, single-source version
+    const customCache = path.join(tmpDir, 'custom-cache');
+    await fsp.mkdir(path.join(customCache, 'oidn'), { recursive: true });
+    await fsp.writeFile(path.join(customCache, 'oidn', 'probe.txt'), 'custom-cache-ok', 'utf8');
+    const prevCacheEnv = process.env.SCULTA_CACHE_DIR;
+    process.env.SCULTA_CACHE_DIR = customCache;
+    try {
+      assert.equal(getCacheRoot(PKG_ROOT), path.resolve(customCache));
+      assert.equal(getOidnWeightPath(PKG_ROOT), path.join(path.resolve(customCache), 'oidn', OIDN_WEIGHT_FILE));
+
+      const srv = createStudioServer({ workspaceRoot: PKG_ROOT });
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      try {
+        const { port } = srv.address();
+        const okRes = await fetch(`http://127.0.0.1:${port}/sculta-lookdev/cache/oidn/probe.txt`);
+        assert.equal(okRes.status, 200);
+        assert.equal(await okRes.text(), 'custom-cache-ok');
+        const rawEscStatus = await new Promise((resolve, reject) => {
+          const sock = net.connect(port, '127.0.0.1', () => {
+            sock.write('GET /sculta-lookdev/cache/%2e%2e/remote_model.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+          });
+          let data = '';
+          sock.on('data', (d) => { data += d.toString('utf8'); });
+          sock.on('end', () => resolve(data.split('\r\n')[0]));
+          sock.on('error', reject);
+        });
+        assert.match(rawEscStatus, /403/);
+      } finally {
+        srv.closeAllConnections?.();
+        await new Promise((r) => srv.close(() => r()));
+      }
+    } finally {
+      if (prevCacheEnv === undefined) delete process.env.SCULTA_CACHE_DIR;
+      else process.env.SCULTA_CACHE_DIR = prevCacheEnv;
+    }
+
+    const cleanInitPath = path.join(tmpDir, 'clean_init.json');
+    const cleanInit = await runCli(['init', 'dist/stage.glb', '--out', cleanInitPath, '--json']);
+    assert.equal(cleanInit.code, 0);
+    const writtenRecipe = JSON.parse(await fsp.readFile(cleanInitPath, 'utf8'));
+    assert.equal(writtenRecipe.model, 'dist/stage.glb', 'init should emit clean relative path without leading slash');
+
+    // Legacy Sculta 0.4.x style GLB fixture (no extras.sculta_yup, no cameras/lights)
+    const v04Pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const v04Bin = Buffer.from(v04Pos.buffer);
+    const v04Glb = packGlb({
+      asset: { version: '2.0', generator: 'sculta-core 0.4.6' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'legacy_part', mesh: 0 }],
+      materials: [{ name: 'body', pbrMetallicRoughness: { baseColorFactor: [0.5, 0.5, 0.5, 1], metallicFactor: 0.2, roughnessFactor: 0.6 } }],
+      meshes: [{ name: 'LegacyMesh', primitives: [{ attributes: { POSITION: 0 }, material: 0, mode: 4 }] }],
+      buffers: [{ byteLength: v04Bin.length }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: v04Bin.length }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }],
+    }, v04Bin);
+    const v04Info = inspectScultaGlbBuffer(v04Glb, 'legacy04.glb');
+    assert.equal(v04Info.sculta.isSculta, true);
+    assert.equal(v04Info.sculta.generator, 'sculta-core 0.4.6');
+    assert.equal(v04Info.sculta.yUp, true);
+    assert.equal(v04Info.hasAnyUV, false);
+    assert.equal(v04Info.cameras.length, 0);
+    assert.equal(v04Info.lights.length, 0);
+    assert.equal(v04Info.materials[0].name, 'body');
+    const v04Session = buildSessionRecipe({ inspection: v04Info, modelUrl: '/legacy04.glb' });
+    assert.equal(v04Session.effective.camera, 'hero');
+    assert.equal(v04Session.sessionRecipe.uvMode, 'auto');
+
+    // Single-source version checks
+    const pkgMeta = JSON.parse(await fsp.readFile(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+    assert.equal(PKG_VERSION, pkgMeta.version);
+    assert.ok(USER_AGENT.startsWith(`sculta-lookdev/${pkgMeta.version} `));
+    const helpRes = await runCli(['--help']);
+    assert.equal(helpRes.code, 0);
+    assert.ok(helpRes.stdout.includes(`sculta-lookdev v${pkgMeta.version}`));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });

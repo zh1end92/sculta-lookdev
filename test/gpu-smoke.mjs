@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Strict Real-GPU WebGPU End-to-End Smoke Suite for sculta-lookdev v1.2.
+ * Strict Real-GPU WebGPU End-to-End Smoke Suite for sculta-lookdev v1.2.1.
  *
  * Requires a WebGPU-capable local Chrome/Edge browser.
- * Exercises ALL 7 release-gate GPU scenarios with zero silent skips:
+ * Exercises ALL 8 release-gate GPU scenarios with zero silent skips:
  *   1. Direct Sculta 0.5.0 GLB (`dist/showcase050.glb`) zero-recipe `--quality fast` render:
  *      verifies model camera (`sculta_hero`), model sun+point lights, `box_uv()`, `vcolor()`,
  *      shared-mesh studs, OIDN denoising, and unconditional `WARN_UNASSIGNED_PART` (`bare_pin`).
@@ -23,6 +23,9 @@
  *      `--views 4 --contact-sheet`): verifies all 4 compass views + stitched 2x2 contact sheet
  *      render inside one browser session with automatic cyclorama rotation (no wall occlusion on
  *      back/side views) and repeated OIDN resets without fallback.
+ *   8. v1.2.1 Single-Session 360-Degree Turntable (`dist/showcase050.glb`, `--turntable 4 --contact-sheet`):
+ *      verifies 4 evenly spaced 0/90/180/270-degree orbit frames + stitched contact sheet with zero
+ *      OIDN fallback and distinct non-blank pixels per angle.
  *
  * Usage:
  *   node test/gpu-smoke.mjs
@@ -231,7 +234,7 @@ async function main() {
     const showcaseGlb = path.join(PKG_ROOT, 'dist', 'showcase050.glb');
     assert.ok(fs.existsSync(showcaseGlb), 'dist/showcase050.glb must exist');
 
-    console.log('\n[gpu-smoke] 1/7: Direct Sculta 0.5.0 GLB zero-recipe --quality fast (auto-camera + model lights + vcolor + bare part warning + OIDN)...');
+    console.log('\n[gpu-smoke] 1/8: Direct Sculta 0.5.0 GLB zero-recipe --quality fast (auto-camera + model lights + vcolor + bare part warning + OIDN)...');
     const out1 = path.join(tmpDir, 'case1_showcase050_native.png');
     const r1 = await runRender({
       inputPath: showcaseGlb,
@@ -258,7 +261,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 2: Direct Sculta 0.5.0 GLB with inline --mat presets (incl. volumetric glass) + --env golden
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 2/7: Direct Sculta 0.5.0 GLB + inline --mat presets (incl. glass) + --env golden...');
+    console.log('\n[gpu-smoke] 2/8: Direct Sculta 0.5.0 GLB + inline --mat presets (incl. glass) + --env golden...');
     const out2 = path.join(tmpDir, 'case2_showcase050_presets.png');
     const r2 = await runRender({
       inputPath: showcaseGlb,
@@ -284,7 +287,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 3: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU pixel check
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 3/7: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU render & pixel check...');
+    console.log('\n[gpu-smoke] 3/8: Embedded PNG baseColorTexture + EXT_mesh_gpu_instancing real-GPU render & pixel check...');
     const instGlb = path.join(tmpDir, 'embedded_tex_instancing.glb');
     await fsp.writeFile(instGlb, buildEmbeddedTextureInstancingGlb());
     const out3 = path.join(tmpDir, 'case3_embedded_tex_instancing.png');
@@ -314,7 +317,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 4: Intentional OIDN missing URL -> automatic non-denoised fallback
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 4/7: OIDN missing weights -> graceful fallback + WARN_DENOISE_FALLBACK...');
+    console.log('\n[gpu-smoke] 4/8: OIDN missing weights -> graceful fallback + WARN_DENOISE_FALLBACK...');
     const out4 = path.join(tmpDir, 'case4_oidn_fallback.png');
     const r4 = await runRender({
       inputPath: showcaseGlb,
@@ -334,7 +337,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 5: Strict offline Poly Haven 1K recipe render (nobita.lookdev.json)
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 5/7: Strict offline Poly Haven 1K render (recipes/nobita.lookdev.json)...');
+    console.log('\n[gpu-smoke] 5/8: Strict offline Poly Haven 1K render (recipes/nobita.lookdev.json)...');
     const nobitaRecipe = path.join(PKG_ROOT, 'recipes', 'nobita.lookdev.json');
     const val = await runValidate({ recipePath: nobitaRecipe, offline: true });
     assert.ok(
@@ -360,7 +363,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 6: v1.1 Product Studio Showcase (softbox + cyclorama + curved UVs + new PBR)
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 6/7: v1.1 Product Studio Showcase (studio_softbox + cyclorama + cylindrical/spherical UV + tinted_glass/copper/marble/leather)...');
+    console.log('\n[gpu-smoke] 6/8: v1.1 Product Studio Showcase (studio_softbox + cyclorama + cylindrical/spherical UV + tinted_glass/copper/marble/leather)...');
     const studioRecipe = path.join(PKG_ROOT, 'recipes', 'showcase050.studio.json');
     const studioVal = await runValidate({ recipePath: studioRecipe, offline: true });
     assert.ok(
@@ -389,7 +392,7 @@ async function main() {
     // -------------------------------------------------------------------------
     // Case 7: v1.2 Single-Session Multi-View 4-Shot + Contact Sheet + Cyclorama Rotation
     // -------------------------------------------------------------------------
-    console.log('\n[gpu-smoke] 7/7: v1.2 Single-Session Multi-View 4-Shot + Contact Sheet (cyclorama auto-rotation + repeated OIDN resets)...');
+    console.log('\n[gpu-smoke] 7/8: v1.2 Single-Session Multi-View 4-Shot + Contact Sheet (cyclorama auto-rotation + repeated OIDN resets)...');
     const out7Sheet = path.join(tmpDir, 'case7_quad_sheet.png');
     const r7 = await runRender({
       inputPath: studioRecipe,
@@ -435,7 +438,49 @@ async function main() {
       `  PASS: ${r7.data.durationSec}s, 4 frames + ${sheetStats.width}x${sheetStats.height} contact sheet (${(sheetBuf.length / 1024).toFixed(1)} KB)`,
     );
 
-    console.log('\n[gpu-smoke] ALL 7/7 REAL-GPU V1.2 SMOKE CHECKS PASSED!');
+    // -------------------------------------------------------------------------
+    // Case 8: v1.2.1 Single-Session 360-Degree Turntable 4-Shot + Contact Sheet
+    // -------------------------------------------------------------------------
+    console.log('\n[gpu-smoke] 8/8: v1.2.1 Single-Session 360-Degree Turntable (--turntable 4 --contact-sheet)...');
+    const out8Sheet = path.join(tmpDir, 'case8_turntable_sheet.png');
+    const r8 = await runRender({
+      inputPath: showcaseGlb,
+      outPath: out8Sheet,
+      turntable: 4,
+      contactSheet: true,
+      width: 400,
+      height: 300,
+      samples: 4,
+      offline: true,
+      onLog: (m) => console.log(`  [gpu] ${m}`),
+    });
+    assert.equal(r8.data.batch, true);
+    assert.equal(r8.data.batchType, 'turntable');
+    assert.equal(r8.data.frameCount, 4);
+    assert.deepEqual(r8.data.frames.map((f) => f.label), ['0°', '90°', '180°', '270°']);
+    assert.ok(
+      !r8.warnings.some((w) => w.code === WARNING_CODES.DENOISE_FALLBACK),
+      `Unexpected OIDN fallback during turntable render: ${JSON.stringify(r8.warnings)}`,
+    );
+    const turnBufs = [];
+    for (const frame of r8.data.frames) {
+      const buf = assertValidPng(frame.outPath, 6_000);
+      const stats = decodePngRgbStats(buf);
+      assert.equal(stats.width, 400);
+      assert.equal(stats.height, 300);
+      assert.ok(stats.nonNeutralPixels > 1_500, `Turntable frame "${frame.view}" appears blank`);
+      turnBufs.push(buf);
+    }
+    assert.ok(!turnBufs[0].equals(turnBufs[2]), '0° and 180° turntable frames must differ');
+    const turnSheetBuf = assertValidPng(out8Sheet, 18_000);
+    const turnSheetStats = decodePngRgbStats(turnSheetBuf);
+    assert.equal(turnSheetStats.width, 400 * 2 + 8 * 3);
+    assert.equal(turnSheetStats.height, 300 * 2 + 8 * 3);
+    console.log(
+      `  PASS: ${r8.data.durationSec}s, 4 turntable frames + ${turnSheetStats.width}x${turnSheetStats.height} sheet (${(turnSheetBuf.length / 1024).toFixed(1)} KB)`,
+    );
+
+    console.log('\n[gpu-smoke] ALL 8/8 REAL-GPU V1.2.1 SMOKE CHECKS PASSED!');
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 {
   "name": "sculta-lookdev",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Photorealistic PBR material preview, metric box/curved UV projection, studio softbox/cyclorama staging, multi-view/turntable batch rendering, official-SDK MCP server, and WebGPU path tracing with Intel OIDN denoising for Sculta 0.5.0 GLB models.",
   "type": "module",
   "license": "MIT",
